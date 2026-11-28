@@ -46,7 +46,8 @@ namespace {
 
 const size_t THREAD_STACK = 1024 * 1024;
 // RGBA frame buffers live in direct memory (the libc heap size is unknown
-// on PS4 and the frames are big). Larger videos are refused.
+// on PS4 and the frames are big). Larger videos are halved while converting
+// (the screen is 1080p); larger still are refused.
 const int MAX_FRAME_W = 1920, MAX_FRAME_H = 1088;
 const size_t FRAME_BYTES = (size_t)MAX_FRAME_W * MAX_FRAME_H * 4;
 const size_t IO_STACK = 1024 * 1024;
@@ -565,17 +566,24 @@ private:
 		const uint32_t pitch = v.pitch ? v.pitch : align_up(v.width, 64);
 		const int w = (int)(v.width - v.cropLeftOffset - v.cropRightOffset) & ~1;
 		const int h = (int)(v.height - v.cropTopOffset - v.cropBottomOffset) & ~1;
-		if (++frames == 1) platform::log("avplayer: video %ux%u", v.width, v.height);
-		if (w <= 0 || h <= 0 || w > MAX_FRAME_W || h > MAX_FRAME_H) return true;
+		const bool half = w > MAX_FRAME_W || h > MAX_FRAME_H; // e.g. 2160p -> 1080p
+		const int out_w = half ? w / 2 : w, out_h = half ? h / 2 : h;
+		if (++frames == 1) platform::log("avplayer: video %ux%u%s", v.width, v.height, half ? ", halved" : "");
+		if (w <= 0 || h <= 0 || out_w > MAX_FRAME_W || out_h > MAX_FRAME_H) return true;
 		const uint8_t *y_plane = (const uint8_t *)vf.pData;
 		const uint8_t *uv_plane = y_plane + (size_t)pitch * v.height;
 		y_plane += (size_t)v.cropTopOffset * pitch + (v.cropLeftOffset & ~1u);
 		uv_plane += (size_t)(v.cropTopOffset / 2) * pitch + (v.cropLeftOffset & ~1u);
-		nv12::nv12_to_rgba(y_plane, uv_plane, pitch, w, h, v.height >= 720, v.videoFullRangeFlag != 0, buffers_[back]);
+		const nv12::Nv12 src{ y_plane, uv_plane, pitch, pitch };
+		if (half) {
+			nv12::convert_rows_half(src, w, 0, h, v.height >= 720, v.videoFullRangeFlag != 0, buffers_[back]);
+		} else {
+			nv12::convert_rows(src, w, 0, h, v.height >= 720, v.videoFullRangeFlag != 0, buffers_[back]);
+		}
 		threads::Lock lock(frame_mutex_);
 		std::swap(ready_, back);
-		ready_w_ = w;
-		ready_h_ = h;
+		ready_w_ = out_w;
+		ready_h_ = out_h;
 		frame_ready_ = true;
 		return true;
 	}
