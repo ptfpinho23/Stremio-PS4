@@ -11,14 +11,20 @@
 #include <orbis/UserService.h>
 #include <orbis/libkernel.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
 
 // Only callable once libSceGnmDriver is loaded (see load_gnm_driver).
 extern "C" int32_t sceGnmSubmitDone();
+// The OpenOrbis header declares this one without its output pointers.
+extern "C" int32_t available_direct_memory(off_t start, off_t end, size_t alignment, off_t *start_out,
+		size_t *size_out) __asm__("sceKernelAvailableDirectMemorySize");
+extern "C" int32_t available_flexible_memory(size_t *size_out) __asm__("sceKernelAvailableFlexibleMemorySize");
 bool g_gnm_loaded = false;
 
 // SceSystemServiceStatus (Sony SDK layout; the OpenOrbis header has no
@@ -59,6 +65,25 @@ struct PrecompiledShader {
 extern "C" PrecompiledShader scePrecompiledShaderEntries[];
 std::map<std::string, PrecompiledShader *> g_shaders;
 
+// `key=value` from /data/stremio_ps4/player.cfg (the same file the player
+// reads), for memory knobs that must be known before the GPU starts.
+long config_mb(const char *key, long fallback) {
+	std::string text;
+	if (!platform::read_file(platform::data_dir() + "player.cfg", text)) return fallback;
+	const std::string needle = std::string(key) + "=";
+	size_t pos = 0;
+	while (pos < text.size()) {
+		size_t end = text.find('\n', pos);
+		if (end == std::string::npos) end = text.size();
+		if (text.compare(pos, needle.size(), needle) == 0) {
+			const long v = atol(text.c_str() + pos + needle.size());
+			return v >= 16 && v <= 512 ? v : fallback;
+		}
+		pos = end + 1;
+	}
+	return fallback;
+}
+
 GLuint load_binary(GLenum type, const char *name) {
 	auto it = g_shaders.find(name);
 	if (it == g_shaders.end()) {
@@ -93,11 +118,15 @@ bool init_gpu() {
 	cfg.size = sizeof(cfg);
 	cfg.flags = ORBIS_PGL_FLAGS_USE_COMPOSITE_EXT | ORBIS_PGL_FLAGS_USE_FLEXIBLE_MEMORY | 0x60;
 	cfg.processOrder = 1;
-	// Piglet reserves this as direct memory up front. The OpenOrbis sample's
-	// 250 + 512 MB left none for the video decoder (AvPlayer's allocations
-	// failed with 0x80020023); the UI needs far less (image cache <= ~150 MB).
-	cfg.systemSharedMemorySize = 128 * 1024 * 1024;
-	cfg.videoSharedMemorySize = 256 * 1024 * 1024;
+	// Piglet reserves this as direct memory up front, out of the 768 MB the
+	// process gets in all. The OpenOrbis sample's 250 + 512 MB left none
+	// for the video decoders; the UI needs far less (image cache ~110 MB,
+	// the video frame 8 MB), and every MB left over goes to the PS4's HEVC
+	// decoder (src/video/vdec2.cpp), which needs 300-500 MB for 4K.
+	// `piglet_system_mb` / `piglet_video_mb` in player.cfg override these.
+	cfg.systemSharedMemorySize = (uint32_t)config_mb("piglet_system_mb", 96) * 1024 * 1024;
+	cfg.videoSharedMemorySize = (uint32_t)config_mb("piglet_video_mb", 112) * 1024 * 1024;
+	platform::log("Piglet pools: system %u MB, video %u MB", cfg.systemSharedMemorySize >> 20, cfg.videoSharedMemorySize >> 20);
 	cfg.maxMappedFlexibleMemory = 170 * 1024 * 1024;
 	cfg.drawCommandBufferSize = 1 * 1024 * 1024;
 	cfg.lcueResourceBufferSize = 1 * 1024 * 1024;
@@ -170,9 +199,14 @@ bool init(int width, int height) {
 	log("SystemService module: 0x%08X", ss);
 	// Controller first (the order of the OpenOrbis input sample), then GPU.
 	init_pad(); // the UI still runs (without input) if this fails
+	log_direct_memory("start");
+	uint64_t affinity = 0;
+	scePthreadGetaffinity(scePthreadSelf(), &affinity);
+	log("cpu affinity 0x%llx (%d cores)", (unsigned long long)affinity, __builtin_popcountll(affinity));
 	if (!init_gpu()) {
 		return false;
 	}
+	log_direct_memory("after Piglet");
 	g_last_present = now();
 	return true;
 }
@@ -206,6 +240,30 @@ bool poll(uint32_t &held) {
 	if (sy < -64) held |= BUTTON_UP;
 	if (sy > 64) held |= BUTTON_DOWN;
 	return true;
+}
+
+void direct_memory(size_t &total, size_t &free_bytes, size_t &largest) {
+	total = sceKernelGetDirectMemorySize();
+	free_bytes = largest = 0;
+	// Walk the free pieces: each call reports the largest free area from
+	// `start`; continuing after it finds the rest.
+	off_t start = 0;
+	for (int i = 0; i < 256 && (size_t)start < total; i++) {
+		off_t at = 0;
+		size_t size = 0;
+		if (available_direct_memory(start, (off_t)total, 16 * 1024, &at, &size) != 0 || size == 0) break;
+		free_bytes += size;
+		largest = std::max(largest, size);
+		start = at + (off_t)size;
+	}
+}
+
+void log_direct_memory(const char *when) {
+	size_t total, free_bytes, largest, flexible = 0;
+	direct_memory(total, free_bytes, largest);
+	if (available_flexible_memory(&flexible) != 0) flexible = 0;
+	log("direct memory at %s: %zu MB total, %zu MB free, largest piece %zu MB; flexible memory free %zu MB", when,
+			total >> 20, free_bytes >> 20, largest >> 20, flexible >> 20);
 }
 
 bool load_gnm_driver() {

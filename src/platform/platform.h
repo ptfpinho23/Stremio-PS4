@@ -66,6 +66,12 @@ bool remove_file(const std::string &path);
 // system treats the app as a GNM app and won't suspend/close it until it
 // calls sceGnmSubmitDone; present() does that while the system UI is up.
 bool load_gnm_driver();
+// Direct (physically contiguous, GPU-visible) memory left for this process:
+// the budget is small for homebrew and Piglet reserves 384 MB of it up front.
+// Fills `total`, the sum of the free pieces and the largest piece, in bytes.
+void direct_memory(size_t &total, size_t &free_bytes, size_t &largest);
+// Logs the same ("direct memory at <when>: ...").
+void log_direct_memory(const char *when);
 #endif
 
 // Builds a shader program from one of Sony's precompiled shader names

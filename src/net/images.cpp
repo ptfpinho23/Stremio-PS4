@@ -21,7 +21,7 @@ namespace images {
 namespace {
 
 const int MAX_WIDTH = 640;          // artwork is shown at card size
-const size_t MAX_TEXTURES = 160;    // ~160 x 0.9 MB of VRAM at most
+const size_t MAX_TEXTURES = 48;     // ~48 x 0.9 MB of VRAM at most (Piglet's video pool is 112 MB)
 const int UPLOADS_PER_FRAME = 2;    // avoid frame hitches
 // Limits checked before decoding: a small file can claim a huge picture.
 const size_t MAX_FILE = 16 * 1024 * 1024;
