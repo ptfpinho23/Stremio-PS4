@@ -103,6 +103,7 @@ if(STREMIO_TESTS)
         tests/fakes.cpp
         tests/test_bidi.cpp
         tests/test_charset.cpp
+        tests/test_hevc_sps.cpp
         tests/test_json.cpp
         tests/test_models.cpp
         tests/test_nv12.cpp
