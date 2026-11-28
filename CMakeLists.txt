@@ -93,6 +93,30 @@ target_link_libraries(torrent_fetch PRIVATE PkgConfig::DEPS)
 target_compile_options(torrent_fetch PRIVATE -Wall -Wno-unused-function)
 target_compile_definitions(torrent_fetch PRIVATE APP_VERSION="${APP_VERSION}")
 
+# Plays a file or URL through the video player without the UI and reports
+# whether it keeps real time; saves a frame for checks (tools/player_bench.cpp).
+add_executable(player_bench
+    tools/player_bench.cpp
+    src/platform/platform_desktop.cpp
+    src/render/renderer.cpp
+    src/render/font.cpp
+    src/render/bidi.cpp
+    src/core/charset.cpp
+    src/net/http.cpp
+    src/net/http_curl.cpp
+    src/net/images.cpp
+    src/net/urls.cpp
+    src/net/range_reader.cpp
+    src/net/byte_source.cpp
+    ${TORRENT_SOURCES}
+    src/video/video_ffmpeg.cpp
+    src/video/video_player.cpp
+)
+target_include_directories(player_bench PRIVATE third_party/stb)
+target_link_libraries(player_bench PRIVATE PkgConfig::DEPS)
+target_compile_options(player_bench PRIVATE -Wall -Wno-unused-function)
+target_compile_definitions(player_bench PRIVATE APP_VERSION="${APP_VERSION}")
+
 # Unit tests: the platform-independent code, plus the Stremio facade against
 # fake platform / HTTP layers (tests/fakes.cpp). No window, network or PS4.
 option(STREMIO_TESTS "Build the unit tests" ON)
