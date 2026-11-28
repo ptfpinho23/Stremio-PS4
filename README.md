@@ -30,8 +30,15 @@ itself.
   memory, and shows its progress (peers, speed) while loading.
 - **Player:**
   - Plays MKV and MP4, H.264, HEVC (including 10-bit), AAC, AC3/E-AC3, DTS
-    and more. Decoding is done in software with FFmpeg, and it handles
-    1080p.
+    and more. Decoding is done in software with FFmpeg, which handles 1080p.
+  - **2160p (4K) streams:** the PS4's CPU can't decode them, so H.264 and
+    HEVC video above 1080p goes to the console's own decoder (Settings →
+    *Hardware decoding*: above 1080p by default, or for all H.264 / HEVC
+    video, or off). Frames are halved to the 1080p screen on the way. If the
+    console's decoder can't take a video, software decoding takes over and
+    drops frames rather than stalling the sound. Press □ in the player for
+    the decoder in use ("HEVC 2160p · hardware") and its fps and timings;
+    `/data/stremio_ps4.log` says why when it falls back.
   - Subtitles embedded in the video (text and Blu-ray/DVD image subtitles)
     or from subtitle add-ons such as OpenSubtitles, grouped into one tab
     per language.
@@ -70,6 +77,7 @@ itself.
 | ◀ ▶ (in the player) | Seek 10 s (presses add up) |
 | ▲ (in the player) | Audio & subtitles |
 | △ (in the player) | Aspect ratio |
+| □ (in the player) | Decoding stats: fps decoded and shown, decode and conversion times (also in Settings) |
 | □ (in Discover) | Filters |
 | ◀ ▶ (on Settings' UI scale) | Smaller / larger; × resets to 100% |
 
@@ -84,6 +92,8 @@ itself.
   their own text, without the badge.
 - **YouTube and external links** aren't supported. Streams that can't be
   played are listed but greyed out.
+- **HDR isn't tone-mapped yet:** 4K HDR (BT.2020 / PQ) video plays, but on
+  the PS4's SDR output it looks flat and desaturated.
 - **Non-Latin subtitles** (Arabic, Hebrew, Persian, Chinese, Japanese,
   Korean, Hindi and other Indic scripts, Thai...) are drawn with bundled Noto
   fonts and shaped with HarfBuzz. Files in legacy encodings are converted

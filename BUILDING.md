@@ -104,7 +104,8 @@ The unit tests (`tests/`) need no window, network or console, and run in CI
 on every push. They cover:
 
 - JSON, subtitle (SRT/WebVTT) and add-on model parsing.
-- The SSE2 YUV → RGBA conversion, checked against the scalar reference.
+- The SSE2 YUV → RGBA conversion (full size and halved, every input layout),
+  checked against the scalar reference.
 - The torrent engine's building blocks: SHA-1 (RFC 3174 vectors), bencode
   and magnet links.
 - The Stremio facade, run against a fake API and fake add-ons
@@ -127,7 +128,19 @@ are never part of the PS4 package:
 | Scripted runs with screenshots | `STREMIO_PS4_SCRIPT="wait 300; r1; wait 30; shot /tmp/s.png; quit"` |
 | An fps and draw-call counter | on by default in these builds |
 
-Every desktop build also has `build/torrent_fetch`, which streams one file
+Every desktop build also has `build/player_bench`, which plays a file or URL
+through the app's video player without the UI and reports once a second
+whether playback keeps real time (the position should advance one second
+per second), with the app's own log lines (decode and conversion times,
+frame dropping). It can save the frame shown at a given time for a look:
+
+```sh
+SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy STREMIO_PS4_WINDOW=1920x1080 \
+  build/player_bench some-2160p.mkv 10 frame.ppm 3
+taskset -c 0 build/player_bench some-2160p.mkv 10   # one core: watch the decoder drop frames
+```
+
+and `build/torrent_fetch`, which streams one file
 of a magnet link through the torrent engine and reports the time to the file
 list, the first byte, the speed and a seek's delay:
 
@@ -147,8 +160,16 @@ readahead behaves as during playback.
 - **System libraries:** `curl -Q DECRYPT ftp://<ps4-ip>:2121/system/common/lib/X.sprx`
   downloads a system library decrypted, so you can read its imports.
 - **Data folder:** `/data/stremio_ps4/` holds the session, the remembered
-  subtitle and audio languages, and the video player choice from Settings
-  (`player.cfg`).
+  subtitle and audio languages, and `player.cfg`: the video player and
+  hardware decoding choices from Settings (`backend=avplayer`,
+  `hwdec=always|4k|off`) plus the decoder tuning knobs listed at the top of
+  `src/video/vdec2.cpp`.
+- **Hardware decoding:** the log says which decoder a video got
+  (`ffmpeg: opened … (HEVC 2160p · hardware)`), why the console's decoder was
+  skipped (`ffmpeg: hardware decoding unavailable: …`), and every step of
+  setting it up (`vdec2: …`: module loading, the compute queue, memory
+  sizes, the create result, the first picture's layout). The player's
+  overlay shows the same decoder line on screen.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the app is built
 and the PS4 pitfalls it works around.
@@ -162,7 +183,7 @@ and the PS4 pitfalls it works around.
 | `src/torrent` | Torrent engine: trackers, DHT, peer wire, piece picking, memory cache |
 | `src/render` | OpenGL ES 2 renderer, FreeType fonts with fallbacks, HarfBuzz shaping, bidi |
 | `src/ui` | Screens (sign-in, Home, Search, Library, Settings, details, player), theme tokens, shared components |
-| `src/video` | Players: FFmpeg (default), AvPlayer (PS4 hardware), YUV conversion |
+| `src/video` | Players: FFmpeg (default) with the PS4's H.264 / HEVC decoder (`vdec2`), AvPlayer, YUV conversion |
 | `src/platform` | PS4 (Piglet, pad, kernel) and desktop (SDL2) back-ends |
 | `assets` | Inter fonts; Noto fonts for other scripts |
 | `sce_sys` | Package icon |
@@ -170,7 +191,7 @@ and the PS4 pitfalls it works around.
 | `third_party/harfbuzz` | HarfBuzz licence (the source is fetched by `tools/build_harfbuzz_ps4.sh`) |
 | `third_party/fonttools` | fontTools licence (`tools/otf2ttf.py` is adapted from it) |
 | `tests` | Unit tests, fake platform / HTTP layers |
-| `tools` | FFmpeg and HarfBuzz build scripts, CJK font converter, Docker build image, `torrent_fetch` |
+| `tools` | FFmpeg and HarfBuzz build scripts, CJK font converter, Docker build image, `torrent_fetch`, `player_bench` |
 | `docs` | Architecture and design notes |
 
 ## Licences of bundled components

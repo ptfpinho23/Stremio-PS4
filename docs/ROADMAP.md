@@ -14,6 +14,24 @@ Nothing here is promised.
   title and content ID, so test packages install next to the release one. It
   replaces the older development copy that test builds still come from.
 
+## Video
+
+### Hardware decoding for everything
+
+The PS4's H.264 / HEVC decoder (`src/video/vdec2.cpp`) is confirmed on a
+PS4 Slim (FW 11.02) and is the default for video above 1080p. Next: make it
+the default for all H.264 / HEVC video once 1080p content has had the same
+amount of testing (Settings → Hardware decoding → "All H.264 / HEVC video"
+turns it on today), and see whether the 2160p 10-bit case can get pipeline
+depth 3 as well (it needs ~30 MB more direct memory than is left).
+
+### HDR tone mapping
+
+4K HDR (BT.2020 / PQ) is converted with the BT.709 matrix and no transfer
+curve, so it looks flat and desaturated on the PS4's SDR output. The
+converter needs a PQ → SDR curve (BT.2390-style knee) and the BT.2020 →
+BT.709 matrix, cheap enough for the 2160p → 1080p path on a Jaguar core.
+
 ## Features
 
 ### Up next
