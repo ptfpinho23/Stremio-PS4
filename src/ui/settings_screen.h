@@ -14,7 +14,7 @@ public:
 	void draw(Renderer &r) override;
 
 private:
-	enum Action { SIGN_OUT, UI_SCALE, VIDEO_PLAYER };
+	enum Action { SIGN_OUT, UI_SCALE, VIDEO_PLAYER, HW_DECODING, PLAYER_STATS };
 	struct Item {
 		Action action;
 		std::string label, value;
@@ -33,4 +33,6 @@ private:
 	bool on_bar_ = false;
 	float sign_out_armed_ = 0; // seconds left to confirm sign-out
 	bool avplayer_ = false;
+	int hwdec_ = 0; // VideoPlayer::HardwareDecoding
+	bool stats_ = false;
 };

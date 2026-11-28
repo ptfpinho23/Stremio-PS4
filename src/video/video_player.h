@@ -29,10 +29,34 @@ public:
 	};
 
 	static std::unique_ptr<VideoPlayer> create();
-	// The backend choice from Settings (PS4): the hardware AvPlayer instead
-	// of FFmpeg. Stored as `backend=avplayer` in <data dir>/player.cfg.
+	// The backend choice from Settings (PS4): the AvPlayer backend instead of
+	// FFmpeg. Stored as `backend=avplayer` in <data dir>/player.cfg.
 	static bool hardware_selected();
 	static void select_hardware(bool hardware);
+	// Hardware decoding inside the FFmpeg player (PS4): the console's H.264 /
+	// HEVC decoder (libSceVideodec2) instead of software, for every video,
+	// only for those above 1080p (the default; software can't keep up with
+	// them), or never. `hwdec=always|4k|off` in player.cfg.
+	enum HardwareDecoding { HW_OFF, HW_ABOVE_1080P, HW_ALWAYS };
+	static HardwareDecoding hardware_decoding();
+	static void select_hardware_decoding(HardwareDecoding mode);
+	// Any `key=value` line of player.cfg ("" if absent): decoder tuning knobs
+	// that can be tried on the console without a rebuild (see vdec2.cpp).
+	static std::string config_value(const std::string &key);
+	// The player's on-screen stats (fps, decode and conversion times), toggled
+	// with Square in the player or in Settings; `stats=on` in player.cfg.
+	static bool stats_enabled();
+	static void select_stats(bool on);
+
+	// Decoding and presentation figures, sampled once a second.
+	struct Stats {
+		double decode_fps = 0;  // pictures the decoder produced per second
+		double shown_fps = 0;   // frames uploaded to the screen per second
+		double decode_ms = 0;   // decoder time per video packet (decode thread)
+		double convert_ms = 0;  // YUV -> RGBA time per frame
+		int dropped = 0;        // frames discarded because they were late
+		bool dropping = false;  // the decoder is skipping frames to keep up
+	};
 	virtual ~VideoPlayer() = default;
 
 	// `headers`: extra HTTP request headers ("Name: value").
@@ -62,4 +86,8 @@ public:
 	// What the input is doing while the player waits (torrent peers and
 	// speed); empty when there's nothing to add to "Buffering…".
 	virtual std::string source_status() const { return std::string(); }
+	// How the video is being decoded, for the player's overlay: e.g.
+	// "HEVC 2160p · hardware" or "H.264 1080p · software". Empty until known.
+	virtual std::string decoder_status() const { return std::string(); }
+	virtual Stats stats() const { return Stats(); }
 };

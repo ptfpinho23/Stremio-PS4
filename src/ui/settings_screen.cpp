@@ -18,8 +18,20 @@ float items_top() { return S(170); }
 const float SIGN_OUT_CONFIRM_SECONDS = 3.0f;
 } // namespace
 
+namespace {
+const char *hwdec_label(int mode) {
+	switch (mode) {
+		case VideoPlayer::HW_OFF: return "Off";
+		case VideoPlayer::HW_ALWAYS: return "All H.264 / HEVC video";
+		default: return "Video above 1080p";
+	}
+}
+} // namespace
+
 SettingsScreen::SettingsScreen(Fonts &fonts, Navigator &nav) : fonts_(fonts), navigator_(nav) {
 	avplayer_ = VideoPlayer::hardware_selected();
+	hwdec_ = VideoPlayer::hardware_decoding();
+	stats_ = VideoPlayer::stats_enabled();
 	refresh_items();
 }
 
@@ -33,8 +45,10 @@ void SettingsScreen::refresh_items() {
 		std::string(pct > theme::UI_SCALE_MIN ? "\xE2\x97\x80  " : "") + std::to_string(pct) + "%" +
 				(pct < theme::UI_SCALE_MAX ? "  \xE2\x96\xB6" : "") });
 #if defined(STREMIO_PS4)
-	items.push_back({ VIDEO_PLAYER, "Video player", avplayer_ ? "PS4 hardware (MP4 only)" : "FFmpeg (plays everything)" });
+	items.push_back({ VIDEO_PLAYER, "Video player", avplayer_ ? "AvPlayer (MP4 only)" : "FFmpeg (plays everything)" });
+	if (!avplayer_) items.push_back({ HW_DECODING, "Hardware decoding", hwdec_label(hwdec_) });
 #endif
+	items.push_back({ PLAYER_STATS, "Decoding stats in the player", stats_ ? "On" : "Off" });
 	for (size_t i = 0; i < items.size() && i < items_.size(); i++) items[i].focus = items_[i].focus;
 	items_.swap(items);
 }
@@ -61,7 +75,20 @@ void SettingsScreen::activate() {
 	} else if (action == VIDEO_PLAYER) {
 		avplayer_ = !avplayer_;
 		VideoPlayer::select_hardware(avplayer_);
-		bar_.show_toast(avplayer_ ? "Videos will use the PS4's hardware player (MP4 only)" : "Videos will use FFmpeg");
+		bar_.show_toast(avplayer_ ? "Videos will use the PS4's AvPlayer (MP4 only)" : "Videos will use FFmpeg");
+	} else if (action == HW_DECODING) {
+		// Off -> above 1080p -> always -> off. The console's decoder takes
+		// over from software for H.264 / HEVC; software stays the fallback.
+		hwdec_ = hwdec_ == VideoPlayer::HW_OFF ? VideoPlayer::HW_ABOVE_1080P :
+				hwdec_ == VideoPlayer::HW_ABOVE_1080P ? VideoPlayer::HW_ALWAYS : VideoPlayer::HW_OFF;
+		VideoPlayer::select_hardware_decoding((VideoPlayer::HardwareDecoding)hwdec_);
+		bar_.show_toast(hwdec_ == VideoPlayer::HW_OFF ? "All video is decoded in software" :
+				hwdec_ == VideoPlayer::HW_ALWAYS ? "The PS4's decoder handles all H.264 / HEVC video" :
+				"The PS4's decoder handles video above 1080p");
+	} else if (action == PLAYER_STATS) {
+		stats_ = !stats_;
+		VideoPlayer::select_stats(stats_);
+		bar_.show_toast(stats_ ? "The player shows fps and decoding times (\xE2\x96\xA1 toggles it)" : "Decoding stats hidden");
 	}
 }
 
@@ -80,6 +107,7 @@ void SettingsScreen::update(double dt, uint32_t pressed) {
 			}
 		}
 		if (pressed & (platform::BUTTON_UP | platform::BUTTON_DOWN)) sign_out_armed_ = 0;
+		index_ = std::min(index_, (int)items_.size() - 1); // an item may have gone (hardware decoding under AvPlayer)
 		if (items_[index_].action == UI_SCALE) {
 			if (pressed & platform::BUTTON_LEFT) step_scale(-1);
 			if (pressed & platform::BUTTON_RIGHT) step_scale(1);
