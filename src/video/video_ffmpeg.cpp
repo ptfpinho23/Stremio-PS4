@@ -1,7 +1,18 @@
-// FFmpeg video backend (desktop, and the default on PS4): software decoding
-// on a thread, the audio output queue as the master clock, RGBA frames
-// uploaded on the main thread. Plays what AvPlayer can't (MKV, HEVC, 10-bit,
-// E-AC3...): pPlay showed the PS4's CPU keeps up with 1080p HEVC 10-bit.
+// FFmpeg video backend (desktop, and the default on PS4): demuxing and
+// decoding on a thread, the audio output queue as the master clock, RGBA
+// frames uploaded on the main thread. Plays what AvPlayer can't (MKV, HEVC,
+// 10-bit, E-AC3...): pPlay showed the PS4's CPU keeps up with 1080p HEVC
+// 10-bit.
+//
+// Video above 1080p is beyond the PS4's CPU, so on PS4 the video is handed to
+// the console's own H.264 / HEVC decoder (vdec2.cpp) when Settings allow it
+// (by default for video above 1080p), with software as the fallback. Its
+// pictures come out in decoding order and are sorted by time here. Frames
+// wider than 2560 pixels are halved while converting to RGBA (the screen is
+// 1080p); software-decoded frames are converted on a thread of their own so
+// the decode thread spends all its time decoding, and when software decoding
+// still can't keep up, non-reference frames are dropped at the decoder so
+// the audio keeps flowing.
 //
 // Network input goes through a ByteSource (RangeReader over our HTTP stack:
 // curl / libSceHttp, or TorrentStream for magnet links) as a custom
@@ -10,6 +21,7 @@
 #include "video_player.h"
 
 #include "nv12.h"
+#include "vdec2.h"
 
 #include "../core/languages.h"
 #include "../net/byte_source.h"
@@ -40,8 +52,9 @@ extern "C" {
 
 namespace {
 
-// Wider frames are scaled down (swscale, slow). 2560 keeps common wide
-// releases (e.g. 2160x1080) on the fast path.
+// Wider frames are halved by the SSE2 converter (2160p -> 1080p), or scaled
+// by swscale (slow) in pixel formats it doesn't know. 2560 keeps common wide
+// releases (e.g. 2160x1080) on the full-size path.
 const int MAX_WIDTH = 2560;
 const int TEXTURE_ALIGN = 32; // frame rows are padded to this many pixels (see the converter)
 const size_t MAX_FRAMES = 6;
@@ -230,6 +243,83 @@ private:
 
 #endif
 
+// --- Decoded pictures -------------------------------------------------------------------
+
+// A decoded 4:2:0 picture from either decoder, before RGBA conversion.
+struct Picture {
+	enum Format { I420, NV12, P10, P010, OTHER } format = OTHER;
+	const uint8_t *data[3] = { nullptr, nullptr, nullptr };
+	size_t stride[3] = { 0, 0, 0 }; // bytes
+	int width = 0, height = 0;      // visible, even
+	bool bt709 = false, full = false;
+	int shift = 8;                  // P010: word >> shift = 8-bit value
+	double pts = -1;
+	const AVFrame *avframe = nullptr; // for swscale when the format is OTHER
+};
+
+bool is_bt709(AVColorSpace space, int height) {
+	// BT.2020 (HDR) gets the nearest matrix available; its PQ transfer isn't
+	// tone-mapped yet.
+	return space == AVCOL_SPC_BT709 || space == AVCOL_SPC_BT2020_NCL || space == AVCOL_SPC_BT2020_CL ||
+			(space == AVCOL_SPC_UNSPECIFIED && height >= 720);
+}
+
+Picture picture_of(const AVFrame *f, double pts) {
+	Picture p;
+	p.avframe = f;
+	p.pts = pts;
+	p.width = f->width & ~1;
+	p.height = f->height & ~1;
+	switch (f->format) {
+		case AV_PIX_FMT_YUV420P:
+		case AV_PIX_FMT_YUVJ420P: p.format = Picture::I420; break;
+		case AV_PIX_FMT_NV12: p.format = Picture::NV12; break;
+		case AV_PIX_FMT_YUV420P10LE: p.format = Picture::P10; break;
+		case AV_PIX_FMT_P010LE: p.format = Picture::P010; break;
+		default: p.format = Picture::OTHER; break;
+	}
+	for (int i = 0; i < 3; i++) {
+		p.data[i] = f->data[i];
+		p.stride[i] = (size_t)std::max(0, f->linesize[i]);
+	}
+	p.bt709 = is_bt709(f->colorspace, f->height);
+	p.full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
+	return p;
+}
+
+// Decides when the software decoder should drop frames: the time it spends
+// per packet against the packets' duration, over windows of a second of
+// video. Tier 1 drops non-reference frames (no visible damage, fewer frames
+// shown). Dropping B-frames too was tried and corrupts the picture on
+// x265 encodes (B-frames reference each other), so it stays at one tier. It
+// steps back down once there is ample headroom, and never more often than
+// every few seconds.
+class DropControl {
+public:
+	explicit DropControl(int max_tier = 1) : max_tier_(max_tier) {}
+	// True when the tier changed; `ratio` then holds the measured load.
+	bool update(double busy, double media, double now, double &ratio) {
+		busy_ += busy;
+		media_ += media;
+		if (media_ < 1.0) return false;
+		ratio = busy_ / media_;
+		busy_ = media_ = 0;
+		int t = tier_;
+		if (ratio > 1.0 && tier_ < max_tier_ && now - changed_ >= 1.0) t++;
+		if (ratio < 0.45 && tier_ > 0 && now - changed_ >= 4.0) t--;
+		if (t == tier_) return false;
+		tier_ = t;
+		changed_ = now;
+		return true;
+	}
+	int tier() const { return tier_; }
+	static AVDiscard skip_frame(int tier) { return tier <= 0 ? AVDISCARD_DEFAULT : AVDISCARD_NONREF; }
+
+private:
+	int max_tier_, tier_ = 0;
+	double busy_ = 0, media_ = 0, changed_ = 0;
+};
+
 // --- Player ---------------------------------------------------------------------------
 
 class FfmpegPlayer : public VideoPlayer {
@@ -252,12 +342,21 @@ public:
 		headers_ = headers;
 		start_ = start;
 		audio_ok_ = audio_.open();
+		conv_stop_ = false;
+		conv_running_ = true;
+		if (!threads::start(convert_entry, this, THREAD_STACK, "stremio_convert")) {
+			conv_running_ = false;
+			state_ = FAILED;
+			error_ = "Couldn't start the player";
+			return;
+		}
 		running_ = true;
 		if (!threads::start(decode_entry, this, THREAD_STACK, "stremio_decode")) {
 			running_ = false;
 			state_ = FAILED;
 			error_ = "Couldn't start the player";
 		}
+		stats_time_ = platform::now();
 	}
 
 	void play() override {
@@ -324,6 +423,7 @@ public:
 			while (frames_.size() >= 2 && frames_[1].pts <= now) {
 				recycle(frames_.front());
 				frames_.pop_front();
+				dropped_late_++;
 			}
 			if (!frames_.empty() && (show_first || frames_.front().pts <= now + 0.01)) {
 				recycle(shown_);
@@ -333,10 +433,16 @@ public:
 				have = true;
 			}
 			const bool audio_drained = !has_audio_ || audio_.queued() < 0.03;
-			ended = state_ == PLAYING && eof_ && frames_.empty() && audio_drained;
+			ended = state_ == PLAYING && eof_ && frames_.empty() && conv_pending_ == 0 && audio_drained;
 		}
 		if (have) upload(shown_);
 		if (ended) state_ = ENDED;
+		sample_stats();
+	}
+
+	Stats stats() const override {
+		threads::Lock lock(stats_mutex_);
+		return stats_;
 	}
 
 	State state() const override { return state_; }
@@ -347,6 +453,10 @@ public:
 	std::string source_status() const override {
 		threads::Lock lock(mutex_);
 		return reader_ ? reader_->status() : std::string();
+	}
+	std::string decoder_status() const override {
+		threads::Lock lock(mutex_);
+		return decoder_status_;
 	}
 
 	std::vector<Track> audio_tracks() const override {
@@ -437,6 +547,7 @@ private:
 
 	void upload(const Frame &f) {
 		const double t0 = platform::now();
+		if (uploads_ == 0) platform::log("ffmpeg: first frame: %dx%d texture (%d shown)", f.width, f.height, f.shown_width);
 		if (texture_.valid() && texture_.width == f.width && texture_.height == f.height) {
 			glBindTexture(GL_TEXTURE_2D, texture_.id);
 			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.width, f.height, GL_RGBA, GL_UNSIGNED_BYTE, f.rgba.data());
@@ -455,7 +566,17 @@ private:
 			threads::Lock lock(mutex_);
 			if (reader_) reader_->abort();
 		}
+		{
+			threads::Lock lock(conv_mutex_);
+			conv_space_.notify_all(); // a decode thread waiting for queue space
+		}
 		while (running_) usleep(2000);
+		{
+			threads::Lock lock(conv_mutex_);
+			conv_stop_ = true;
+			conv_wake_.notify_all();
+		}
+		while (conv_running_) usleep(2000);
 		if (audio_ok_) audio_.close();
 		audio_ok_ = false;
 		{
@@ -483,9 +604,288 @@ private:
 		sub_sel_ = -1;
 		want_audio_ = -2;
 		want_sub_ = -2;
+		{
+			threads::Lock lock(mutex_);
+			decoder_status_.clear();
+		}
+		{
+			threads::Lock lock(stats_mutex_);
+			stats_ = Stats();
+			acc_ = StatAcc();
+		}
+		dropped_late_ = 0;
+		reorder_late_ = 0;
+		reorder_last_ = -1;
 		opened_ = false;
 		failed_ = false;
 		state_ = IDLE;
+	}
+
+	// --- Frames into the queue ----------------------------------------------------------
+
+	void queue_frame(Frame &f, uint32_t gen) {
+		threads::Lock lock(mutex_);
+		if (gen == generation_) {
+			frames_.push_back(std::move(f));
+		} else {
+			recycle(f);
+		}
+	}
+
+	// Decoded pictures are converted on their own thread: the decode thread
+	// hands them over (a reference to a software frame, or a picture in one
+	// of the console decoder's buffers) and only waits when two are queued.
+	// The console decoder's pictures also get sorted into display order
+	// there (`reorder_`), since it outputs some of them early.
+	struct ConvItem {
+		AVFrame *frame = nullptr; // software frame, or
+		Picture picture;          // a picture in the console decoder's buffer...
+		void *hw_buffer = nullptr;
+		uint64_t hw_ticket = 0;
+		uint32_t gen = 0;
+		bool flush = false; // ...or a marker: release every reordered frame (end of stream)
+	};
+	static const size_t CONV_QUEUE = 2;
+
+	// False when the player is closing (the item wasn't taken).
+	bool enqueue_item(ConvItem &item) {
+		threads::Lock lock(conv_mutex_);
+		while (conv_queue_.size() >= CONV_QUEUE && !abort_ && !conv_stop_) conv_space_.wait(conv_mutex_);
+		if (abort_ || conv_stop_) return false;
+		conv_queue_.push_back(item);
+		conv_pending_++;
+		conv_wake_.notify_one();
+		return true;
+	}
+
+	void enqueue_convert(const AVFrame *frame, double pts, uint32_t gen) {
+		AVFrame *copy = av_frame_alloc();
+		if (!copy || av_frame_ref(copy, frame) < 0) {
+			av_frame_free(&copy);
+			return;
+		}
+		ConvItem item;
+		item.frame = copy;
+		item.picture.pts = pts;
+		item.gen = gen;
+		if (!enqueue_item(item)) av_frame_free(&copy);
+	}
+
+	// Waits until the converter has handled everything queued (before the
+	// console decoder's buffers go away).
+	void drain_converter() {
+		while (conv_pending_ > 0 && conv_running_) usleep(1000);
+	}
+
+	static void *convert_entry(void *self) {
+		static_cast<FfmpegPlayer *>(self)->convert_loop();
+		return nullptr;
+	}
+
+	void convert_loop() {
+		for (;;) {
+			ConvItem item;
+			{
+				threads::Lock lock(conv_mutex_);
+				while (conv_queue_.empty() && !conv_stop_) conv_wake_.wait(conv_mutex_);
+				if (conv_queue_.empty()) break;
+				item = conv_queue_.front();
+				conv_queue_.pop_front();
+				conv_space_.notify_all();
+			}
+			if (item.flush) {
+				reorder_release(true);
+				conv_pending_--;
+				continue;
+			}
+			Frame f;
+			const double t0 = platform::now();
+			const bool stale = abort_ || item.gen != generation_;
+			const bool ok = !stale && convert(item.frame ? picture_of(item.frame, item.picture.pts) : item.picture, f);
+			if (item.frame) av_frame_free(&item.frame);
+#if defined(STREMIO_PS4)
+			if (item.hw_buffer) {
+				Vdec2Decoder *owner = hw_owner_.load();
+				if (owner) owner->release_buffer(item.hw_buffer, item.hw_ticket);
+			}
+#endif
+			if (ok) {
+				account_convert(platform::now() - t0);
+				if (item.hw_buffer) {
+					reorder_push(f, item.gen);
+				} else {
+					queue_frame(f, item.gen);
+				}
+			} else {
+				threads::Lock lock(mutex_);
+				recycle(f);
+			}
+			conv_pending_--;
+		}
+		reorder_release(true);
+		sws_freeContext(sws_);
+		sws_ = nullptr;
+		conv_running_ = false;
+	}
+
+	// --- Display-order sorting of the console decoder's pictures (converter thread) ----
+
+	struct Pending {
+		Frame frame;
+		uint32_t gen;
+	};
+
+	void reorder_push(Frame &f, uint32_t gen) {
+		if (gen != reorder_gen_) { // after a seek: what's waiting is stale
+			threads::Lock lock(mutex_);
+			for (Pending &p : reorder_) recycle(p.frame);
+			reorder_.clear();
+			reorder_last_ = -1;
+			reorder_gen_ = gen;
+		}
+		reorder_.push_back({ std::move(f), gen });
+		reorder_release(false);
+	}
+
+	// Lets the earliest frame go once `reorder_depth_` later ones wait
+	// behind it (or all of them).
+	void reorder_release(bool all) {
+		while (!reorder_.empty() && (all || (int)reorder_.size() > reorder_depth_)) {
+			size_t best = 0;
+			for (size_t i = 1; i < reorder_.size(); i++) {
+				if (reorder_[i].frame.pts < reorder_[best].frame.pts) best = i;
+			}
+			Pending p = std::move(reorder_[best]);
+			reorder_.erase(reorder_.begin() + best);
+			if (p.frame.pts >= 0 && p.frame.pts < reorder_last_) {
+				// Later than its turn: the reorder depth was too small.
+				if (++reorder_late_ <= 3) platform::log("ffmpeg: a frame came out of the decoder too late (%.3f after %.3f)", p.frame.pts, reorder_last_);
+				threads::Lock lock(mutex_);
+				recycle(p.frame);
+				continue;
+			}
+			reorder_last_ = p.frame.pts;
+			queue_frame(p.frame, p.gen);
+		}
+	}
+
+	// --- Stats -----------------------------------------------------------------------------
+
+	struct StatAcc {
+		double decode_time = 0, convert_time = 0;
+		int packets = 0, converted = 0, decoded = 0;
+		bool dropping = false;
+	};
+	void account_decode(double seconds, int decoded_pictures) {
+		threads::Lock lock(stats_mutex_);
+		acc_.decode_time += seconds;
+		acc_.packets++;
+		acc_.decoded += decoded_pictures;
+	}
+	void account_convert(double seconds) {
+		threads::Lock lock(stats_mutex_);
+		acc_.convert_time += seconds;
+		acc_.converted++;
+	}
+	void set_dropping(bool dropping) {
+		threads::Lock lock(stats_mutex_);
+		acc_.dropping = dropping;
+	}
+	// Main thread, once a second: turns the counters into rates.
+	void sample_stats() {
+		const double now = platform::now();
+		const double dt = now - stats_time_;
+		if (dt < 1.0) return;
+		threads::Lock lock(stats_mutex_);
+		Stats s;
+		s.decode_fps = acc_.decoded / dt;
+		s.shown_fps = (uploads_ - stats_uploads_) / dt;
+		s.decode_ms = acc_.packets ? acc_.decode_time * 1000 / acc_.packets : 0;
+		s.convert_ms = acc_.converted ? acc_.convert_time * 1000 / acc_.converted : 0;
+		s.dropped = dropped_late_;
+		s.dropping = acc_.dropping;
+		stats_ = s;
+		acc_.decode_time = acc_.convert_time = 0;
+		acc_.packets = acc_.converted = acc_.decoded = 0;
+		stats_uploads_ = uploads_;
+		stats_time_ = now;
+	}
+
+	// RGBA conversion of a decoded picture into `f` (a frame buffer from the
+	// pool). Known 4:2:0 layouts go through the SSE2 converter, halved when
+	// wider than MAX_WIDTH; anything else through swscale.
+	bool convert(const Picture &p, Frame &f) {
+		int w = p.width, h = p.height;
+		if (w <= 0 || h <= 0) return false;
+		const bool fast = p.format != Picture::OTHER;
+		const bool half = fast && w > MAX_WIDTH;
+		int ow = half ? w / 2 : w, oh = half ? h / 2 : h;
+		if (!fast) {
+			if (!p.avframe) return false;
+			if (ow > MAX_WIDTH) {
+				oh = (int)((int64_t)oh * MAX_WIDTH / ow) & ~1;
+				ow = MAX_WIDTH;
+			}
+			sws_ = sws_getCachedContext(sws_, p.avframe->width, p.avframe->height, (AVPixelFormat)p.avframe->format, ow, oh,
+					AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+			if (!sws_) return false;
+		}
+		// Rows padded to a multiple of 32 pixels: on PS4, uploading a
+		// 1436-wide frame took ~50 ms, and 1.7 ms once padded to 1440
+		// (Piglet has a slow path for other row widths).
+		const int tw = (ow + TEXTURE_ALIGN - 1) & ~(TEXTURE_ALIGN - 1);
+		f.pts = p.pts;
+		f.width = tw;
+		f.shown_width = ow;
+		f.height = oh;
+		{
+			threads::Lock lock(mutex_);
+			if (!pool_.empty()) {
+				f.rgba = std::move(pool_.back());
+				pool_.pop_back();
+			}
+		}
+		f.rgba.resize((size_t)tw * oh * 4);
+		uint8_t *out = f.rgba.data();
+		if (fast) {
+			// Our SSE2 converter (swscale took ~20 ms per 1080p 10-bit frame on PS4).
+			const bool bt709 = p.bt709, full = p.full;
+			switch (p.format) {
+				case Picture::NV12: {
+					const nv12::Nv12 src{ p.data[0], p.data[1], p.stride[0], p.stride[1] };
+					half ? nv12::convert_rows_half(src, w, 0, h, bt709, full, out, tw) : nv12::convert_rows(src, w, 0, h, bt709, full, out, tw);
+					break;
+				}
+				case Picture::P10: {
+					const nv12::P10 src{ p.data[0], p.data[1], p.data[2], p.stride[0], p.stride[1] };
+					half ? nv12::convert_rows_half(src, w, 0, h, bt709, full, out, tw) : nv12::convert_rows(src, w, 0, h, bt709, full, out, tw);
+					break;
+				}
+				case Picture::P010: {
+					const nv12::P010 src{ p.data[0], p.data[1], p.stride[0], p.stride[1], p.shift };
+					half ? nv12::convert_rows_half(src, w, 0, h, bt709, full, out, tw) : nv12::convert_rows(src, w, 0, h, bt709, full, out, tw);
+					break;
+				}
+				default: {
+					const nv12::I420 src{ p.data[0], p.data[1], p.data[2], p.stride[0], p.stride[1] };
+					half ? nv12::convert_rows_half(src, w, 0, h, bt709, full, out, tw) : nv12::convert_rows(src, w, 0, h, bt709, full, out, tw);
+					break;
+				}
+			}
+		} else {
+			uint8_t *dst[4] = { out, nullptr, nullptr, nullptr };
+			int stride[4] = { tw * 4, 0, 0, 0 };
+			sws_scale(sws_, p.avframe->data, p.avframe->linesize, 0, p.avframe->height, dst, stride);
+		}
+		// The padding repeats each row's last pixel, so filtering at the
+		// picture's right edge doesn't pull in garbage.
+		if (tw > ow) {
+			for (int y = 0; y < oh; y++) {
+				uint32_t *row = (uint32_t *)(out + (size_t)y * tw * 4);
+				std::fill(row + ow, row + tw, row[ow - 1]);
+			}
+		}
+		return true;
 	}
 
 	static int interrupt(void *self) { return static_cast<FfmpegPlayer *>(self)->abort_.load(); }
@@ -559,7 +959,6 @@ private:
 			return;
 		}
 		AVCodecContext *vdec = nullptr, *adec = nullptr;
-		SwsContext *sws = nullptr;
 		SwrContext *swr = nullptr;
 		AVPacket *pkt = av_packet_alloc();
 		AVFrame *frame = av_frame_alloc();
@@ -567,21 +966,44 @@ private:
 		uint32_t gen = generation_;
 		int vi = -1, ai = -1, si = -1;
 		AVCodecContext *sdec = nullptr;
-		int frames_converted = 0;
-		double convert_time = 0;
+		int frames_converted = 0, video_packets = 0, drop_tier = 0, decoded_in_packet = 0;
+		double decode_time = 0, frame_duration = 1.0 / 25;
+		std::unique_ptr<DropControl> drops;
+		std::string status; // the decoder line without the "too slow" suffix
+#if defined(STREMIO_PS4)
+		std::unique_ptr<Vdec2Decoder> hw;
+		bool hw_bt709 = true, hw_full = false;
+#endif
 
 		auto open_decoder = [&](int index, AVCodecContext *&ctx) {
-			const AVCodec *codec = avcodec_find_decoder(fmt->streams[index]->codecpar->codec_id);
+			const AVCodecParameters *par = fmt->streams[index]->codecpar;
+			const AVCodec *codec = avcodec_find_decoder(par->codec_id);
 			if (!codec) return false;
 			ctx = avcodec_alloc_context3(codec);
-			avcodec_parameters_to_context(ctx, fmt->streams[index]->codecpar);
+			avcodec_parameters_to_context(ctx, par);
 			ctx->pkt_timebase = fmt->streams[index]->time_base;
 #if defined(STREMIO_PS4)
-			ctx->thread_count = 5; // 6 usable cores; the rest of the app is light
+			// 6 usable cores; the rest of the app is light. Above 1080p every
+			// core counts.
+			ctx->thread_count = par->codec_type == AVMEDIA_TYPE_VIDEO && (par->width > 1920 || par->height > 1088) ? 6 : 5;
 #else
 			ctx->thread_count = 0;
 #endif
 			return avcodec_open2(ctx, codec, nullptr) >= 0;
+		};
+		auto set_decoder_status = [&](const std::string &s) {
+			status = s;
+			threads::Lock lock(mutex_);
+			decoder_status_ = s;
+		};
+		// "HEVC 2160p · software"
+		auto software_status = [&](int index) {
+			const AVCodecParameters *par = fmt->streams[index]->codecpar;
+			std::string codec = avcodec_get_name(par->codec_id);
+			if (codec == "h264") codec = "H.264";
+			else if (codec == "hevc") codec = "HEVC";
+			else for (char &c : codec) c = (char)toupper((unsigned char)c);
+			return codec + " " + std::to_string(par->height) + "p \xC2\xB7 software";
 		};
 		auto pts_of = [&](int index) {
 			int64_t ts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
@@ -590,6 +1012,9 @@ private:
 		auto do_seek = [&](double target) {
 			const int64_t ts = (int64_t)((target + offset) * AV_TIME_BASE);
 			avformat_seek_file(fmt, -1, INT64_MIN, ts, ts, 0);
+#if defined(STREMIO_PS4)
+			if (hw) hw->reset(); // frames still being converted are stale (generation) and get dropped
+#endif
 			if (vdec) avcodec_flush_buffers(vdec);
 			if (adec) avcodec_flush_buffers(adec);
 			if (sdec) avcodec_flush_buffers(sdec);
@@ -599,82 +1024,72 @@ private:
 			}
 			skip_until = target;
 		};
-		auto on_video = [&]() {
-			const double pts = pts_of(vi);
-			if (pts >= 0 && pts < skip_until - 0.04) return;
-			int w = frame->width & ~1, h = frame->height & ~1;
-			if (w > MAX_WIDTH) {
-				h = (int)((int64_t)h * MAX_WIDTH / w) & ~1;
-				w = MAX_WIDTH;
-			}
-			// Common 4:2:0 formats without scaling: our SSE2 converter (swscale
-			// took ~20 ms per 1080p 10-bit frame on PS4).
-			const AVPixelFormat pf = (AVPixelFormat)frame->format;
-			const bool fast = w <= frame->width && (frame->width & ~1) == w &&
-					(pf == AV_PIX_FMT_YUV420P || pf == AV_PIX_FMT_YUVJ420P || pf == AV_PIX_FMT_NV12 ||
-							pf == AV_PIX_FMT_YUV420P10LE);
-			if (!fast) {
-				sws = sws_getCachedContext(sws, frame->width, frame->height, pf, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR,
-						nullptr, nullptr, nullptr);
-				if (!sws) return;
-			}
-			// Rows padded to a multiple of 32 pixels: on PS4, uploading a
-			// 1436-wide frame took ~50 ms, and 1.7 ms once padded to 1440
-			// (Piglet has a slow path for other row widths).
-			const int tw = (w + TEXTURE_ALIGN - 1) & ~(TEXTURE_ALIGN - 1);
-			Frame f;
-			f.pts = pts;
-			f.width = tw;
-			f.shown_width = w;
-			f.height = h;
-			{
-				threads::Lock lock(mutex_);
-				if (!pool_.empty()) {
-					f.rgba = std::move(pool_.back());
-					pool_.pop_back();
-				}
-			}
-			f.rgba.resize((size_t)tw * h * 4);
-			uint8_t *dst[4] = { f.rgba.data(), nullptr, nullptr, nullptr };
-			int stride[4] = { tw * 4, 0, 0, 0 };
-			const double t0 = platform::now();
-			if (fast) {
-				const bool bt709 = frame->colorspace == AVCOL_SPC_BT709 ||
-						(frame->colorspace == AVCOL_SPC_UNSPECIFIED && frame->height >= 720);
-				const bool full = frame->color_range == AVCOL_RANGE_JPEG || pf == AV_PIX_FMT_YUVJ420P;
-				const size_t ys = frame->linesize[0], cs = frame->linesize[1];
-				if (pf == AV_PIX_FMT_NV12) {
-					nv12::convert_rows(nv12::Nv12{ frame->data[0], frame->data[1], ys, cs }, w, 0, h, bt709, full, f.rgba.data(), tw);
-				} else if (pf == AV_PIX_FMT_YUV420P10LE) {
-					nv12::convert_rows(nv12::P10{ frame->data[0], frame->data[1], frame->data[2], ys, cs }, w, 0, h, bt709, full,
-							f.rgba.data(), tw);
-				} else {
-					nv12::convert_rows(nv12::I420{ frame->data[0], frame->data[1], frame->data[2], ys, cs }, w, 0, h, bt709, full,
-							f.rgba.data(), tw);
-				}
-			} else {
-				sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst, stride);
-			}
-			// The padding repeats each row's last pixel, so filtering at the
-			// picture's right edge doesn't pull in garbage.
-			if (tw > w) {
-				for (int y = 0; y < h; y++) {
-					uint32_t *row = (uint32_t *)(f.rgba.data() + (size_t)y * tw * 4);
-					std::fill(row + w, row + tw, row[w - 1]);
-				}
-			}
-			convert_time += platform::now() - t0;
+		auto log_progress = [&]() {
 			if (++frames_converted % 300 == 0) {
-				platform::log("ffmpeg: %d frames, avg convert %.1f ms, avg upload %.1f ms", frames_converted,
-						convert_time * 1000 / frames_converted, upload_time_ * 1000 / std::max(1, uploads_.load()));
-			}
-			threads::Lock lock(mutex_);
-			if (gen == generation_) {
-				frames_.push_back(std::move(f));
-			} else {
-				recycle(f);
+				platform::log("ffmpeg: %d frames, upload %.1f ms, decode %.1f ms/packet (%s%s)", frames_converted,
+						upload_time_ * 1000 / std::max(1, uploads_.load()), decode_time * 1000 / std::max(1, video_packets),
+						decoder_status().c_str(), drop_tier > 0 ? ", dropping frames" : "");
 			}
 		};
+		// A software-decoded frame: off to the converter thread.
+		auto on_video = [&]() {
+			const double pts = pts_of(vi);
+			decoded_in_packet++;
+			if (pts >= 0 && pts < skip_until - 0.04) return;
+			enqueue_convert(frame, pts, gen);
+			log_progress();
+		};
+#if defined(STREMIO_PS4)
+		// A picture from the console's decoder: off to the converter thread,
+		// which releases the buffer and sorts the frame into display order.
+		auto on_hw_picture = [&](const HwPicture &hp) {
+			decoded_in_packet++;
+			ConvItem item;
+			Picture &p = item.picture;
+			p.format = hp.sixteen_bit ? Picture::P010 : Picture::NV12;
+			p.data[0] = hp.y;
+			p.data[1] = hp.uv;
+			p.stride[0] = p.stride[1] = hp.pitch_bytes;
+			p.width = hp.width;
+			p.height = hp.height;
+			p.bt709 = hw_bt709;
+			p.full = hw_full;
+			p.shift = hp.sample_shift;
+			p.pts = hp.has_pts ? hp.pts * av_q2d(fmt->streams[vi]->time_base) - offset : -1.0;
+			item.hw_buffer = hp.buffer;
+			item.hw_ticket = hp.ticket;
+			item.gen = gen;
+			const bool skip = p.pts >= 0 && p.pts < skip_until - 0.04;
+			if (skip || !enqueue_item(item)) {
+				hw->release_buffer(hp.buffer, hp.ticket);
+				return;
+			}
+			log_progress();
+		};
+		// End of the console decoder's pictures (end of stream, fallback):
+		// what waits to be reordered can go.
+		auto hw_flush_reorder = [&]() {
+			ConvItem marker;
+			marker.flush = true;
+			marker.gen = gen;
+			enqueue_item(marker);
+		};
+		// The console's decoder gave up: continue in software from here.
+		auto hw_fallback = [&]() {
+			platform::log("ffmpeg: hardware decoding failed after %d pictures; switching to software", hw ? hw->pictures() : 0);
+			hw_flush_reorder();
+			drain_converter();
+			hw_owner_ = nullptr;
+			hw.reset();
+			if (!open_decoder(vi, vdec)) {
+				vi = -1;
+				if (ai < 0) fail("This video can't be decoded");
+				return;
+			}
+			set_decoder_status(software_status(vi));
+			do_seek(std::max(0.0, clock()));
+		};
+#endif
 		std::vector<int16_t> audio_buf;
 		auto on_audio = [&]() {
 			const double pts = pts_of(ai);
@@ -748,8 +1163,9 @@ private:
 						}
 					}
 				}
-				const int fw = sdec->width > 0 ? sdec->width : (vdec ? vdec->width : 1920);
-				const int fh = sdec->height > 0 ? sdec->height : (vdec ? vdec->height : 1080);
+				const AVCodecParameters *vpar = vi >= 0 ? fmt->streams[vi]->codecpar : nullptr;
+				const int fw = sdec->width > 0 ? sdec->width : (vpar && vpar->width > 0 ? vpar->width : 1920);
+				const int fh = sdec->height > 0 ? sdec->height : (vpar && vpar->height > 0 ? vpar->height : 1080);
 				cue.x = (float)x0 / fw;
 				cue.y = (float)y0 / fh;
 				cue.fw = (float)cue.w / fw;
@@ -806,15 +1222,50 @@ private:
 				break;
 			}
 		}
-		if (vi >= 0 && !open_decoder(vi, vdec)) vi = -1;
+		if (vi >= 0) {
+			const AVStream *vs = fmt->streams[vi];
+			const AVCodecParameters *par = vs->codecpar;
+			if (vs->avg_frame_rate.num > 0 && vs->avg_frame_rate.den > 0) frame_duration = 1.0 / av_q2d(vs->avg_frame_rate);
+			const bool big = par->width > 1920 || par->height > 1088;
+			(void)big;
+#if defined(STREMIO_PS4)
+			const HardwareDecoding mode = hardware_decoding();
+			if (mode == HW_ALWAYS || (mode == HW_ABOVE_1080P && big)) {
+				std::string why;
+				hw = Vdec2Decoder::open(*par, vs->time_base.num, vs->time_base.den, why);
+				if (hw) {
+					hw_bt709 = is_bt709(par->color_space, par->height);
+					hw_full = par->color_range == AVCOL_RANGE_JPEG;
+					reorder_depth_ = hw->reorder();
+					hw_owner_ = hw.get();
+					set_decoder_status(hw->status());
+				} else {
+					platform::log("ffmpeg: hardware decoding unavailable: %s", why.c_str());
+				}
+			} else {
+				platform::log("ffmpeg: hardware decoding %s", mode == HW_OFF ? "is off" : "is for video above 1080p only");
+			}
+			if (!hw) {
+#endif
+				if (open_decoder(vi, vdec)) {
+					set_decoder_status(software_status(vi));
+					drops.reset(new DropControl()); // drops frames when it falls behind
+				} else {
+					vi = -1;
+				}
+#if defined(STREMIO_PS4)
+			}
+#endif
+		}
 		if (ai >= 0 && !open_decoder(ai, adec)) ai = -1;
 		if (vi < 0 && ai < 0) {
 			fail("No playable video or audio in this stream");
 			goto done;
 		}
-		platform::log("ffmpeg: opened %s in %.1f s: %s, video %s %dx%d, audio %s %d ch, %.0f s", urls::for_log(url_).c_str(),
-				platform::now() - t_open, fmt->iformat->name, vi >= 0 ? avcodec_get_name(vdec->codec_id) : "-",
-				vi >= 0 ? vdec->width : 0, vi >= 0 ? vdec->height : 0, ai >= 0 ? avcodec_get_name(adec->codec_id) : "-",
+		platform::log("ffmpeg: opened %s in %.1f s: %s, video %s %dx%d (%s), audio %s %d ch, %.0f s", urls::for_log(url_).c_str(),
+				platform::now() - t_open, fmt->iformat->name, vi >= 0 ? avcodec_get_name(fmt->streams[vi]->codecpar->codec_id) : "-",
+				vi >= 0 ? fmt->streams[vi]->codecpar->width : 0, vi >= 0 ? fmt->streams[vi]->codecpar->height : 0,
+				vi >= 0 ? decoder_status().c_str() : "-", ai >= 0 ? avcodec_get_name(adec->codec_id) : "-",
 				ai >= 0 ? adec->ch_layout.nb_channels : 0, duration_.load());
 		has_audio_ = ai >= 0 && audio_ok_;
 		{
@@ -848,7 +1299,7 @@ private:
 		if (start > 0) do_seek(start);
 		opened_ = true;
 
-		while (!abort_) {
+		while (!abort_ && !failed_) {
 			const int wa = want_audio_.exchange(-2);
 			if (wa >= 0 && wa != ai) {
 				avcodec_free_context(&adec);
@@ -881,6 +1332,12 @@ private:
 			err = av_read_frame(fmt, pkt);
 			if (err < 0) {
 				if (err == AVERROR_EOF || avio_feof(fmt->pb)) {
+#if defined(STREMIO_PS4)
+					if (hw) {
+						if (!hw->flush(on_hw_picture)) platform::log("ffmpeg: hardware decoder flush failed");
+						hw_flush_reorder();
+					}
+#endif
 					if (vdec) { avcodec_send_packet(vdec, nullptr); drain(vdec, true); avcodec_flush_buffers(vdec); }
 					if (adec) { avcodec_send_packet(adec, nullptr); drain(adec, false); avcodec_flush_buffers(adec); }
 					eof_ = true;
@@ -892,13 +1349,50 @@ private:
 				}
 				break;
 			}
-			if (pkt->stream_index == vi && avcodec_send_packet(vdec, pkt) >= 0) drain(vdec, true);
-			else if (pkt->stream_index == ai && avcodec_send_packet(adec, pkt) >= 0) drain(adec, false);
-			else if (pkt->stream_index == si && sdec) on_subtitle();
+			if (pkt->stream_index == vi) {
+				const double t0 = platform::now();
+				video_packets++;
+				decoded_in_packet = 0;
+#if defined(STREMIO_PS4)
+				if (hw) {
+					if (!hw->decode(pkt, on_hw_picture)) hw_fallback();
+				} else
+#endif
+				if (vdec) {
+					if (avcodec_send_packet(vdec, pkt) >= 0) drain(vdec, true);
+					const double busy = platform::now() - t0;
+					decode_time += busy;
+					const double dur = pkt->duration > 0 ? pkt->duration * av_q2d(fmt->streams[vi]->time_base) : frame_duration;
+					double ratio = 0;
+					if (drops && drops->update(busy, std::min(std::max(dur, 0.001), 1.0), platform::now(), ratio)) {
+						drop_tier = drops->tier();
+						vdec->skip_frame = DropControl::skip_frame(drop_tier);
+						platform::log("ffmpeg: decoding takes %.0f%% of real time: %s", ratio * 100,
+								drop_tier == 0 ? "showing every frame again" : "dropping non-reference frames");
+						{
+							threads::Lock lock(mutex_);
+							decoder_status_ = drop_tier > 0 ? status + " \xC2\xB7 too slow" : status;
+						}
+						set_dropping(drop_tier > 0);
+					}
+				}
+				if (!vdec) decode_time += platform::now() - t0;
+				account_decode(platform::now() - t0, decoded_in_packet);
+			} else if (pkt->stream_index == ai && avcodec_send_packet(adec, pkt) >= 0) {
+				drain(adec, false);
+			} else if (pkt->stream_index == si && sdec) {
+				on_subtitle();
+			}
 			av_packet_unref(pkt);
 		}
 	done:
-		sws_freeContext(sws);
+#if defined(STREMIO_PS4)
+		if (hw) {
+			drain_converter(); // pictures still in its buffers
+			hw_owner_ = nullptr;
+			hw.reset();
+		}
+#endif
 		swr_free(&swr);
 		avcodec_free_context(&vdec);
 		avcodec_free_context(&adec);
@@ -948,7 +1442,30 @@ private:
 	uint32_t cue_ids_ = 0, sub_texture_cue_ = 0;
 	Texture sub_texture_;
 	std::string thread_error_;
+	std::string decoder_status_; // guarded by mutex_
+	SwsContext *sws_ = nullptr;  // converter thread only
 	bool show_next_ = true;
+	// Converter thread.
+	threads::Mutex conv_mutex_;
+	threads::CondVar conv_wake_, conv_space_;
+	std::deque<ConvItem> conv_queue_;
+	std::atomic<int> conv_pending_{ 0 }; // queued or being converted
+	std::atomic<bool> conv_stop_{ false }, conv_running_{ false };
+#if defined(STREMIO_PS4)
+	std::atomic<Vdec2Decoder *> hw_owner_{ nullptr }; // whose buffers the converter releases
+#endif
+	std::vector<Pending> reorder_; // converter thread only
+	std::atomic<int> reorder_depth_{ 2 };
+	uint32_t reorder_gen_ = 0;
+	double reorder_last_ = -1;
+	int reorder_late_ = 0;
+	// Stats (stats_mutex_), sampled by the main thread.
+	mutable threads::Mutex stats_mutex_;
+	StatAcc acc_;
+	Stats stats_;
+	double stats_time_ = 0;
+	int stats_uploads_ = 0;
+	int dropped_late_ = 0; // main thread
 	// Wall clock, for media without audio.
 	std::atomic<double> wall_pts_{ 0 };
 	double wall_start_ = 0;

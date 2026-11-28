@@ -127,6 +127,7 @@ PlayerScreen::PlayerScreen(Fonts &fonts, Navigator &nav, const Args &args)
 	for (int i = 0; i < ASPECT_COUNT; i++) {
 		if (aspect == ASPECTS[i].name) aspect_ = i;
 	}
+	stats_ = VideoPlayer::stats_enabled();
 	rebuild_subtitle_options();
 
 	// Subtitles from add-ons (OpenSubtitles etc.), matched to this file when
@@ -434,6 +435,11 @@ void PlayerScreen::update(double dt, uint32_t pressed) {
 				write_pref(PREF_ASPECT, ASPECTS[aspect_].name);
 				toast_.show(std::string("Aspect ratio: ") + ASPECTS[aspect_].name);
 			}
+			if (pressed & platform::BUTTON_SQUARE) {
+				stats_ = !stats_;
+				VideoPlayer::select_stats(stats_);
+				toast_.show(stats_ ? "Decoding stats on" : "Decoding stats off");
+			}
 		}
 	}
 
@@ -627,6 +633,9 @@ void PlayerScreen::draw(Renderer &r) {
 		const float y = H - S(150);
 		r.text(fonts_.page_header, fonts_.page_header.ellipsize(args_.title, right - x), x, y, theme::BASE_CONTENT);
 		if (!args_.subtitle.empty()) r.text(fonts_.body, args_.subtitle, x, y + S(36), theme::BASE_CONTENT_MUTED);
+		// How the video is decoded ("HEVC 2160p · hardware"), at the right.
+		const std::string decoder = player_->decoder_status();
+		if (!decoder.empty()) r.text(fonts_.small, decoder, right - fonts_.small.measure(decoder), y, theme::BASE_CONTENT_MUTED);
 		const double duration = player_->duration();
 		const double position = pending_seek_ >= 0 ? pending_seek_ : player_->position();
 		const float bar_y = H - S(72);
@@ -636,12 +645,33 @@ void PlayerScreen::draw(Renderer &r) {
 		const std::string total = format_time(duration);
 		r.text(fonts_.body, total, right - fonts_.body.measure(total), ty, theme::BASE_CONTENT);
 		const std::vector<ui::Hint> hints = { { "\xC3\x97", "Play / Pause" }, { "\xE2\x97\x80 \xE2\x96\xB6", "Seek" },
-			{ "\xE2\x96\xB2", "Audio & subtitles" }, { "\xE2\x96\xB3", "Aspect ratio" }, { "\xE2\x97\x8B", "Back" } };
+			{ "\xE2\x96\xB2", "Audio & subtitles" }, { "\xE2\x96\xB3", "Aspect ratio" }, { "\xE2\x96\xA1", "Stats" },
+			{ "\xE2\x97\x8B", "Back" } };
 		ui::hints(r, fonts_.small, hints, (W - ui::hints_width(fonts_.small, hints)) / 2, ty);
 		r.pop();
 	}
 
 	if (menu_ > 0.01f) draw_menu(r);
+	if (stats_ && state != VideoPlayer::FAILED) draw_stats(r);
 
 	toast_.draw(r, fonts_.body, W / 2, S(40));
+}
+
+// Top-left: the decoder and its figures, e.g.
+// "HEVC 2160p · hardware" / "23.9 fps decoded · 23.9 shown · decode 4 ms · convert 9 ms".
+void PlayerScreen::draw_stats(Renderer &r) {
+	const VideoPlayer::Stats s = player_->stats();
+	std::string decoder = player_->decoder_status();
+	if (decoder.empty()) decoder = "Decoder starting\xE2\x80\xA6";
+	char buf[160];
+	snprintf(buf, sizeof(buf), "%.1f fps decoded \xC2\xB7 %.1f shown \xC2\xB7 decode %.0f ms \xC2\xB7 convert %.0f ms%s%s", s.decode_fps,
+			s.shown_fps, s.decode_ms, s.convert_ms, s.dropped > 0 ? (" \xC2\xB7 " + std::to_string(s.dropped) + " late").c_str() : "",
+			s.dropping ? " \xC2\xB7 dropping frames" : "");
+	Font &f = fonts_.small;
+	const float pad = S(14), line = f.size() * 1.4f;
+	const float w = std::max(f.measure(decoder), f.measure(buf)) + 2 * pad;
+	const float x = S(40), y = S(40);
+	r.rounded_rect(x, y, w, 2 * line + pad, S(8), rgb(0x000000, 0.6f));
+	r.text(f, decoder, x + pad, y + pad * 0.5f + f.size(), theme::BASE_CONTENT);
+	r.text(f, buf, x + pad, y + pad * 0.5f + f.size() + line, theme::BASE_CONTENT_MUTED);
 }

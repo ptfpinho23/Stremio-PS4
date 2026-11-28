@@ -65,6 +65,7 @@ private:
 	void update_menu(uint32_t pressed);
 	void draw_subtitles(Renderer &r, float vx, float vy, float vw, float vh);
 	void draw_menu(Renderer &r);
+	void draw_stats(Renderer &r);
 
 	Fonts &fonts_;
 	Navigator &nav_;
@@ -80,6 +81,7 @@ private:
 	VideoPlayer::State last_state_ = VideoPlayer::IDLE;
 	ui::Toast toast_;
 	int aspect_ = 0; // index into the aspect ratio modes (player_screen.cpp)
+	bool stats_ = false; // decoding stats overlay (Square)
 
 	// Tracks and subtitles.
 	std::vector<SubtitleItem> addon_subs_;
