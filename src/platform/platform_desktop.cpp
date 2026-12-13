@@ -5,6 +5,8 @@
 //   STREMIO_PS4_SCRIPT="wait 30; right; right; down; wait 20; shot /tmp/a.png; quit"
 // Steps run one after another; button steps press and release a button,
 // `wait N` waits N frames, `shot PATH` saves the window as PNG.
+// STREMIO_PS4_KEYBOARD=<text> stands in for the PS4's system keyboard: it
+// "opens" for half a second and then answers with <text>.
 
 #include "platform.h"
 
@@ -382,6 +384,38 @@ std::string data_dir() {
 int64_t unix_time() {
 	return (int64_t)time(nullptr);
 }
+
+// No system keyboard on the desktop: screens use their own keys. Development
+// builds can fake one (see the top of this file).
+#if defined(STREMIO_DEV)
+namespace {
+int g_keyboard_frames = 0; // > 0: "open" for this many more polls
+}
+bool keyboard_available() {
+	return getenv("STREMIO_PS4_KEYBOARD") != nullptr;
+}
+bool keyboard_open(const std::string &, const std::string &, int) {
+	if (!keyboard_available() || g_keyboard_frames > 0) return false;
+	g_keyboard_frames = 30;
+	return true;
+}
+KeyboardState keyboard_poll(std::string &text) {
+	if (g_keyboard_frames <= 0) return KEYBOARD_CLOSED;
+	if (--g_keyboard_frames > 0) return KEYBOARD_OPEN;
+	text = getenv("STREMIO_PS4_KEYBOARD");
+	return KEYBOARD_DONE;
+}
+#else
+bool keyboard_available() {
+	return false;
+}
+bool keyboard_open(const std::string &, const std::string &, int) {
+	return false;
+}
+KeyboardState keyboard_poll(std::string &) {
+	return KEYBOARD_CLOSED;
+}
+#endif
 
 bool read_file(const std::string &path, std::string &out) {
 	std::ifstream f(path, std::ios::binary);

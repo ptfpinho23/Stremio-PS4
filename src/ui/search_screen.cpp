@@ -25,15 +25,23 @@ float key() {
 	return std::min(S(64), fit);
 }
 float kb_w() { return KEY_COLS * key() + (KEY_COLS - 1) * key_gap(); }
-float results_x() { return MARGIN_X + kb_w() + S(64); }
+// With the system keyboard there are no keys on screen: the field is wider
+// and the results take the full width below it.
+bool g_native = false;
+float field_w() { return g_native ? S(760) : kb_w(); }
+float results_x() { return g_native ? MARGIN_X : MARGIN_X + kb_w() + S(64); }
+float results_top() { return g_native ? content_top() + query_h() + S(44) : content_top(); }
 float view_w() { return W - MARGIN_X - results_x(); }
 CardRowLayout layout() { return { S(330), S(186), S(22), S(56), S(290), S(100) }; }
 const float SEARCH_DELAY = 0.6f;
+const int MAX_QUERY = 60;
 
 } // namespace
 
-SearchScreen::SearchScreen(Fonts &fonts, Navigator &nav) : fonts_(fonts), navigator_(nav) {
-	build_keys();
+SearchScreen::SearchScreen(Fonts &fonts, Navigator &nav)
+	: fonts_(fonts), navigator_(nav), native_(platform::keyboard_available()) {
+	g_native = native_;
+	if (!native_) build_keys();
 	// Come back to the last search (e.g. after opening a result).
 	query_ = stremio().search_query();
 	rebuild_rows();
@@ -64,7 +72,7 @@ void SearchScreen::press_key(const Key &k) {
 		if (!query_.empty()) query_.pop_back();
 	} else if (k.label == "Clear") {
 		query_.clear();
-	} else if (query_.size() < 60) {
+	} else if (query_.size() < (size_t)MAX_QUERY) {
 		query_ += k.text;
 	}
 	cursor_time_ = 0;
@@ -101,7 +109,7 @@ void SearchScreen::move_keyboard(int dx, int dy) {
 void SearchScreen::move_results(int dx, int dy) {
 	CardRow &row = rows_[row_];
 	if (dx != 0) {
-		if (dx < 0 && row.selected == 0) {
+		if (dx < 0 && row.selected == 0 && !native_) {
 			area_ = KEYBOARD; // off the left edge: back to the keyboard
 			return;
 		}
@@ -113,6 +121,34 @@ void SearchScreen::move_results(int dx, int dy) {
 		row_ = target;
 	} else if (dy > 0) {
 		area_ = BAR;
+	} else if (native_) {
+		area_ = KEYBOARD; // above the first row: the query field
+	}
+}
+
+void SearchScreen::set_query(const std::string &query) {
+	query_ = query;
+	// Leading and trailing spaces from the keyboard aren't part of the title.
+	while (!query_.empty() && query_.back() == ' ') query_.pop_back();
+	query_.erase(0, query_.find_first_not_of(' '));
+	cursor_time_ = 0;
+	if (query_ != stremio().search_query()) stremio().search(query_);
+}
+
+// The query field with the system keyboard: ✕ opens it, △ clears the query.
+void SearchScreen::update_field(uint32_t pressed) {
+	if (pressed & platform::BUTTON_ACCEPT) {
+		typing_ = platform::keyboard_open("Search", query_, MAX_QUERY);
+	} else if ((pressed & platform::BUTTON_TRIANGLE) && !query_.empty()) {
+		set_query("");
+	} else if (pressed & platform::BUTTON_DOWN) {
+		const int first = next_row_with_cards(rows_, -1, 1);
+		if (first >= 0) {
+			area_ = RESULTS;
+			if (rows_[row_].cards.empty()) row_ = first;
+		} else {
+			area_ = BAR;
+		}
 	}
 }
 
@@ -135,11 +171,26 @@ void SearchScreen::rebuild_rows() {
 
 void SearchScreen::update(double dt, uint32_t pressed) {
 	if (stremio().search_rev != seen_search_rev_) rebuild_rows();
+	if (typing_) {
+		// The system keyboard has the controller until it closes.
+		std::string text;
+		const platform::KeyboardState state = platform::keyboard_poll(text);
+		if (state == platform::KEYBOARD_DONE) set_query(text);
+		typing_ = state == platform::KEYBOARD_OPEN;
+		pressed = 0;
+	}
 	if (bar_.handle_shoulders(pressed, fonts_, navigator_)) return;
 
 	if (area_ == BAR) {
 		if (bar_.handle_focused(pressed, fonts_, navigator_)) return;
-		if (pressed & platform::BUTTON_UP) area_ = KEYBOARD;
+		if (pressed & platform::BUTTON_UP) {
+			// Back up to the results when they are what's above the bar.
+			const int last = native_ ? next_row_with_cards(rows_, (int)rows_.size(), -1) : -1;
+			area_ = last >= 0 ? RESULTS : KEYBOARD;
+			if (last >= 0) row_ = last;
+		}
+	} else if (area_ == KEYBOARD && native_) {
+		update_field(pressed);
 	} else if (area_ == KEYBOARD) {
 		if (pressed & platform::BUTTON_LEFT) move_keyboard(-1, 0);
 		if (pressed & platform::BUTTON_RIGHT) move_keyboard(1, 0);
@@ -176,7 +227,7 @@ void SearchScreen::update(double dt, uint32_t pressed) {
 	// Keep the focused row in view.
 	float top = 0;
 	for (int i = 0; i < row_ && i < (int)rows_.size(); i++) top += row_height(rows_[i], layout());
-	content_scroll_ = ui::follow(content_scroll_, top, layout().height, tabs::content_bottom() - content_top(), dt);
+	content_scroll_ = ui::follow(content_scroll_, top, layout().height, tabs::content_bottom() - results_top(), dt);
 	bar_.update(dt, area_ == BAR);
 }
 
@@ -184,34 +235,42 @@ void SearchScreen::draw(Renderer &r) {
 	// Results (drawn first: the header and keyboard bands cover the overflow).
 	if (rows_.empty()) {
 		const bool searching = search_delay_ > 0 || query_ != stremio().search_query();
-		const std::string hint = query_.empty() ? "Search for movies and series with the keyboard"
+		const std::string hint = query_.empty() ? (native_ ? "Press \xC3\x97 to type the title of a movie or series"
+																   : "Search for movies and series with the keyboard")
 				: searching ? "" : "No results for \"" + query_ + "\"";
-		r.text(fonts_.body, fonts_.body.ellipsize(hint, view_w()), results_x(), content_top() + S(40), theme::BASE_CONTENT_MUTED);
+		r.text(fonts_.body, fonts_.body.ellipsize(hint, view_w()), results_x(), results_top() + S(40), theme::BASE_CONTENT_MUTED);
 	}
-	float y = content_top() - content_scroll_;
+	float y = results_top() - content_scroll_;
 	for (const CardRow &row : rows_) {
 		const float h = row_height(row, layout());
 		if (y < tabs::content_bottom() && y + h > 0) draw_row(r, fonts_, row, layout(), results_x(), y, view_w());
 		y += h;
 	}
 
-	// Left band: query + keyboard (covers cards scrolled to the left).
-	r.rect(0, content_top() - S(10), results_x() - S(24), tabs::content_bottom() - content_top() + S(10), theme::BASE_100);
-	r.rect(0, 0, W, content_top() - S(10), theme::BASE_100);
+	if (native_) {
+		// Top band: the header and the query field (covers rows scrolled up).
+		r.rect(0, 0, W, results_top() - S(10), theme::BASE_100);
+	} else {
+		// Left band: query + keyboard (covers cards scrolled to the left).
+		r.rect(0, content_top() - S(10), results_x() - S(24), tabs::content_bottom() - content_top() + S(10), theme::BASE_100);
+		r.rect(0, 0, W, content_top() - S(10), theme::BASE_100);
+	}
 	r.text(fonts_.page_header, "Search", MARGIN_X, S(96), theme::BASE_CONTENT);
 
 	// The query field (daisyUI input): ringed while typing.
 	const float ring = area_ == KEYBOARD ? 1.0f : 0.0f;
-	ui::begin_focus(r, MARGIN_X, content_top(), kb_w(), query_h(), theme::radius_field(), ring, 1.0f, theme::BASE_300);
-	r.rounded_rect(MARGIN_X, content_top(), kb_w(), query_h(), theme::radius_field(), theme::BASE_200);
+	ui::begin_focus(r, MARGIN_X, content_top(), field_w(), query_h(), theme::radius_field(), ring, 1.0f, theme::BASE_300);
+	r.rounded_rect(MARGIN_X, content_top(), field_w(), query_h(), theme::radius_field(), theme::BASE_200);
 	r.pop();
 	const float qx = MARGIN_X + S(20), qy = content_top() + query_h() / 2 + S(10);
 	if (query_.empty()) {
 		r.text(fonts_.card_title, "Type a title", qx, qy, theme::BASE_CONTENT_MUTED);
 	} else {
-		const std::string shown = query_.size() > 26 ? "\xE2\x80\xA6" + query_.substr(query_.size() - 25) : query_;
+		// (The system keyboard can type any script: cut by width, not bytes.)
+		const std::string shown = native_ ? fonts_.card_title.ellipsize(query_, field_w() - S(40))
+				: query_.size() > 26 ? "\xE2\x80\xA6" + query_.substr(query_.size() - 25) : query_;
 		r.text(fonts_.card_title, shown, qx, qy, theme::BASE_CONTENT);
-		if (std::fmod(cursor_time_, 1.0f) < 0.6f) {
+		if (!native_ && std::fmod(cursor_time_, 1.0f) < 0.6f) {
 			r.rect(qx + fonts_.card_title.measure(shown) + S(3), content_top() + S(18), S(3), query_h() - S(36), theme::PRIMARY);
 		}
 	}
@@ -227,8 +286,17 @@ void SearchScreen::draw(Renderer &r) {
 		r.text(font, k.label, x + (w - font.measure(k.label)) / 2, ky + key() / 2 + font.size() * 0.36f, theme::BASE_CONTENT);
 		r.pop(); // keys stay bright: the whole keyboard is one control
 	}
-	const float hint_y = keys_top() + (keys_.back().row + 1) * (key() + key_gap()) + S(30);
-	ui::hints(r, fonts_.small, { { "\xE2\x97\x8B", "Delete" }, { "\xE2\x96\xB6", "Results" } }, MARGIN_X, hint_y);
+	if (native_) {
+		// Beside the field, while it has the focus.
+		if (area_ == KEYBOARD) {
+			std::vector<ui::Hint> hints = { { "\xC3\x97", "Type" } };
+			if (!query_.empty()) hints.push_back({ "\xE2\x96\xB3", "Clear" });
+			ui::hints(r, fonts_.small, hints, MARGIN_X + field_w() + S(32), content_top() + query_h() / 2 + fonts_.small.size() * 0.36f);
+		}
+	} else {
+		const float hint_y = keys_top() + (keys_.back().row + 1) * (key() + key_gap()) + S(30);
+		ui::hints(r, fonts_.small, { { "\xE2\x97\x8B", "Delete" }, { "\xE2\x96\xB6", "Results" } }, MARGIN_X, hint_y);
+	}
 
 	bar_.draw(r, fonts_);
 }

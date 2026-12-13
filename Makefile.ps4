@@ -39,7 +39,7 @@ HARFBUZZ_LIBS := -Lharfbuzz_ps4/install/lib -lharfbuzz
 
 LIBS        := $(FFMPEG_LIBS) $(HARFBUZZ_LIBS) -lc -lm -lclang_rt.builtins-x86_64 -lkernel -lc++ -lSceSysmodule -lSceSystemService -lSceUserService -lScePad -lSceFreeType \
                -lSceNet -lSceSsl -lSceHttp -lSceAvPlayer -lSceAudioOut -lSceVideoOut -lSceGnmDriver \
-               -lScePigletv2VSH -lScePrecompiledShaders -lSceShellCoreUtil -lSceRtc
+               -lScePigletv2VSH -lScePrecompiledShaders -lSceShellCoreUtil -lSceRtc -lSceImeDialog
 
 # Privileges needed for Piglet (same as the OpenOrbis Piglet sample).
 AUTHINFO    := "000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"

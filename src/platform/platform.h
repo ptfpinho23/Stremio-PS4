@@ -57,6 +57,22 @@ std::string data_dir();
 // Wall-clock time, seconds since the Unix epoch.
 int64_t unix_time();
 
+// The system's own keyboard for typing text (PS4: the IME dialog, drawn by
+// the system over the app). Screens fall back to their own keys when there
+// is none (desktop).
+bool keyboard_available();
+// Shows it with `text` to edit (UTF-8), at most `max_chars` characters.
+// False if it couldn't be shown.
+bool keyboard_open(const std::string &title, const std::string &text, int max_chars);
+enum KeyboardState {
+	KEYBOARD_CLOSED,    // not showing
+	KEYBOARD_OPEN,      // the user is typing: the app's own input should wait
+	KEYBOARD_DONE,      // confirmed: `text` holds what was typed (reported once)
+	KEYBOARD_CANCELLED, // dismissed (reported once)
+};
+// Call every frame while a keyboard was opened.
+KeyboardState keyboard_poll(std::string &text);
+
 bool read_file(const std::string &path, std::string &out);
 bool write_file(const std::string &path, const std::string &data);
 bool remove_file(const std::string &path);

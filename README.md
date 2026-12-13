@@ -17,7 +17,7 @@ itself.
 - **Discover:** browse any add-on catalogue as a poster grid, loading more
   titles as you scroll. □ opens the filters: type, catalogue and genre (or
   year).
-- **Search** across all your add-ons, with an on-screen keyboard.
+- **Search** across all your add-ons, typed with the PS4's own keyboard.
 - **Library:** everything in your Stremio library as a poster grid, filtered
   by type and sorted by recently watched, name or most watched. Add or
   remove titles from their details page with △.

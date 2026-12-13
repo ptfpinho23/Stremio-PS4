@@ -1,6 +1,8 @@
-// Search tab: an on-screen keyboard (left) and one row of results per add-on
-// catalog that supports searching (right). Searches after a short pause in
-// typing, like Stremio's TV app.
+// Search tab: the query field and one row of results per add-on catalog that
+// supports searching. On PS4 the field opens the system keyboard (✕) and the
+// results fill the screen below it; where there is no system keyboard
+// (desktop) an on-screen one sits on the left, with the results on the right,
+// and searches after a short pause in typing.
 #pragma once
 
 #include "card.h"
@@ -17,7 +19,7 @@ public:
 	void draw(Renderer &r) override;
 
 private:
-	enum Area { KEYBOARD, RESULTS, BAR };
+	enum Area { KEYBOARD, RESULTS, BAR }; // KEYBOARD: the query field, or the on-screen keys
 	struct Key {
 		std::string label, text; // text typed; "" for the special keys
 		int col, row, span;
@@ -29,10 +31,14 @@ private:
 	void move_keyboard(int dx, int dy);
 	void move_results(int dx, int dy);
 	void rebuild_rows();
+	void update_field(uint32_t pressed);
+	void set_query(const std::string &query);
 
 	Fonts &fonts_;
 	Navigator &navigator_;
 	tabs::TabBar bar_{ tabs::SEARCH };
+	const bool native_; // the system keyboard types the query
+	bool typing_ = false; // it is open
 	Area area_ = KEYBOARD;
 	std::vector<Key> keys_;
 	int key_ = 0;

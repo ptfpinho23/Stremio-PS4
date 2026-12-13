@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <vector>
 
 // Only callable once libSceGnmDriver is loaded (see load_gnm_driver).
 extern "C" int32_t sceGnmSubmitDone();
@@ -166,6 +167,90 @@ bool init_gpu() {
 	return true;
 }
 
+int g_user = ORBIS_USER_SERVICE_USER_ID_SYSTEM; // whose keyboard settings the IME dialog uses
+
+// --- The system keyboard: libSceImeDialog ------------------------------------------
+// The dialog works on UTF-16 text. OpenOrbis' header declares the buffers as
+// wchar_t, which is 32 bits in this build, so the parameters are laid out
+// here with 16-bit characters (0x60 bytes, as the system expects).
+struct ImeDialogParam {
+	int32_t user_id;
+	int32_t type;                // 0: default (every language the user enabled)
+	uint64_t supported_languages; // 0: all
+	int32_t enter_label;         // 2: "Search"
+	int32_t input_method;
+	void *filter;
+	uint32_t option;
+	uint32_t max_text_length;
+	uint16_t *input_text_buffer; // in: the text to edit; out: the result
+	float pos_x, pos_y;
+	int32_t horizontal_alignment, vertical_alignment; // 1: centre
+	const uint16_t *placeholder;
+	const uint16_t *title;
+	int8_t reserved[16];
+};
+static_assert(sizeof(ImeDialogParam) == 0x60, "ImeDialogParam layout");
+struct ImeDialogResult {
+	int32_t end_status; // 0: OK, 1: cancelled, 2: aborted
+	int8_t reserved[12];
+};
+extern "C" int32_t ime_dialog_init(const ImeDialogParam *param, void *extended) __asm__("sceImeDialogInit");
+extern "C" int32_t ime_dialog_get_status() __asm__("sceImeDialogGetStatus"); // 0 none, 1 running, 2 finished
+extern "C" int32_t ime_dialog_get_result(ImeDialogResult *result) __asm__("sceImeDialogGetResult");
+extern "C" int32_t ime_dialog_term() __asm__("sceImeDialogTerm");
+
+int g_ime_module = 1; // 1: not loaded yet; 0: loaded; < 0: failed
+bool g_ime_open = false;
+std::vector<uint16_t> g_ime_text, g_ime_title;
+
+std::vector<uint16_t> to_utf16(const std::string &s) {
+	std::vector<uint16_t> out;
+	for (size_t i = 0; i < s.size();) {
+		const unsigned char c = (unsigned char)s[i];
+		uint32_t cp = c;
+		int extra = 0;
+		if (c >= 0xF0) { cp = c & 0x07; extra = 3; }
+		else if (c >= 0xE0) { cp = c & 0x0F; extra = 2; }
+		else if (c >= 0xC0) { cp = c & 0x1F; extra = 1; }
+		i++;
+		for (; extra > 0 && i < s.size(); extra--, i++) cp = (cp << 6) | ((unsigned char)s[i] & 0x3F);
+		if (cp >= 0x10000) {
+			cp -= 0x10000;
+			out.push_back((uint16_t)(0xD800 + (cp >> 10)));
+			out.push_back((uint16_t)(0xDC00 + (cp & 0x3FF)));
+		} else {
+			out.push_back((uint16_t)cp);
+		}
+	}
+	return out;
+}
+
+std::string from_utf16(const uint16_t *s, size_t max) {
+	std::string out;
+	for (size_t i = 0; i < max && s[i]; i++) {
+		uint32_t cp = s[i];
+		if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < max && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) {
+			cp = 0x10000 + ((cp - 0xD800) << 10) + (s[++i] - 0xDC00);
+		}
+		if (cp < 0x80) {
+			out += (char)cp;
+		} else if (cp < 0x800) {
+			out += (char)(0xC0 | (cp >> 6));
+			out += (char)(0x80 | (cp & 0x3F));
+		} else if (cp < 0x10000) {
+			out += (char)(0xE0 | (cp >> 12));
+			out += (char)(0x80 | ((cp >> 6) & 0x3F));
+			out += (char)(0x80 | (cp & 0x3F));
+		} else {
+			out += (char)(0xF0 | (cp >> 18));
+			out += (char)(0x80 | ((cp >> 12) & 0x3F));
+			out += (char)(0x80 | ((cp >> 6) & 0x3F));
+			out += (char)(0x80 | (cp & 0x3F));
+		}
+	}
+	return out;
+}
+
 // Controller: with the Piglet privileges this app needs, sceUserServiceInitialize
 // crashes unless the UserService and Pad modules are loaded first.
 bool init_pad() {
@@ -177,6 +262,7 @@ bool init_pad() {
 	sceUserServiceInitialize(&param);
 	int user = ORBIS_USER_SERVICE_USER_ID_SYSTEM;
 	sceUserServiceGetInitialUser(&user);
+	g_user = user;
 	scePadInit();
 	g_pad = scePadOpen(user, 0, 0, nullptr);
 	if (g_pad < 0) platform::log("pad: scePadOpen failed 0x%08X", g_pad);
@@ -386,6 +472,58 @@ int64_t unix_time() {
 		return 0;
 	}
 	return (int64_t)tv.tv_sec;
+}
+
+bool keyboard_available() {
+	if (g_ime_module == 1) {
+		g_ime_module = sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG);
+		log("keyboard: IME dialog module -> 0x%08X", g_ime_module);
+	}
+	return g_ime_module == 0;
+}
+
+bool keyboard_open(const std::string &title, const std::string &text, int max_chars) {
+	if (!keyboard_available() || g_ime_open) return false;
+	max_chars = std::max(1, std::min(max_chars, 255));
+	g_ime_title = to_utf16(title);
+	g_ime_title.push_back(0);
+	g_ime_text = to_utf16(text);
+	if ((int)g_ime_text.size() > max_chars) g_ime_text.resize((size_t)max_chars);
+	g_ime_text.resize((size_t)max_chars + 1, 0); // room for the result and its terminator
+	ImeDialogParam param;
+	memset(&param, 0, sizeof(param));
+	param.user_id = g_user;
+	param.enter_label = 2; // "Search"
+	param.max_text_length = (uint32_t)max_chars;
+	param.input_text_buffer = g_ime_text.data();
+	param.pos_x = g_width / 2.0f;
+	param.pos_y = g_height / 2.0f;
+	param.horizontal_alignment = 1;
+	param.vertical_alignment = 1;
+	param.title = g_ime_title.data();
+	const int rc = ime_dialog_init(&param, nullptr);
+	if (rc < 0) {
+		log("keyboard: sceImeDialogInit -> 0x%08X", rc);
+		return false;
+	}
+	g_ime_open = true;
+	return true;
+}
+
+KeyboardState keyboard_poll(std::string &text) {
+	if (!g_ime_open) return KEYBOARD_CLOSED;
+	if (ime_dialog_get_status() != 2) return KEYBOARD_OPEN;
+	ImeDialogResult result;
+	memset(&result, 0, sizeof(result));
+	const int rc = ime_dialog_get_result(&result);
+	ime_dialog_term();
+	g_ime_open = false;
+	if (rc < 0 || result.end_status != 0) {
+		if (rc < 0) log("keyboard: sceImeDialogGetResult -> 0x%08X", rc);
+		return KEYBOARD_CANCELLED;
+	}
+	text = from_utf16(g_ime_text.data(), g_ime_text.size());
+	return KEYBOARD_DONE;
 }
 
 bool read_file(const std::string &path, std::string &out) {
