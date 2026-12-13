@@ -2,8 +2,10 @@
 // software; on PS4, Settings can switch to the hardware decoder (MP4/H.264).
 #include "video_player.h"
 
+#include "../net/range_reader.h"
 #include "../platform/platform.h"
 
+#include <cstdlib>
 #include <map>
 
 std::unique_ptr<VideoPlayer> create_ffmpeg_player();
@@ -91,6 +93,10 @@ std::string VideoPlayer::config_value(const std::string &key) {
 }
 
 std::unique_ptr<VideoPlayer> VideoPlayer::create() {
+	// `range_connections=1..8` in player.cfg: parallel connections for HTTP
+	// video (default 4), to try on connections that limit each one.
+	const std::string connections = config_value("range_connections");
+	RangeReader::set_connections(connections.empty() ? 4 : atoi(connections.c_str()));
 #if defined(STREMIO_PS4)
 	if (hardware_selected()) {
 		platform::log("player: AvPlayer backend");

@@ -340,7 +340,7 @@ void log(const char *fmt, ...) {
 	va_end(ap);
 	printf("[stremio_ps4] %s\n", buf);
 	if (g_log) {
-		fprintf(g_log, "%s\n", buf);
+		fprintf(g_log, "%8.2f %s\n", now(), buf); // seconds: what took how long can be read afterwards
 		fflush(g_log);
 	}
 }

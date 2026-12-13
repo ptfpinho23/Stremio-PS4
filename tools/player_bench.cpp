@@ -64,7 +64,10 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	std::unique_ptr<VideoPlayer> player = VideoPlayer::create();
-	player->open(url, {}, 0);
+	// PLAYER_BENCH_START=<seconds>: start there, like resuming a title (the
+	// demuxer then reads its index and seeks before the first frame).
+	const char *start_at = getenv("PLAYER_BENCH_START");
+	player->open(url, {}, start_at ? atof(start_at) : 0);
 
 	const double t0 = platform::now();
 	double next_report = 0, play_started = -1;
@@ -102,8 +105,18 @@ int main(int argc, char **argv) {
 		platform::present();
 		if (elapsed >= next_report) {
 			next_report = elapsed + 1.0;
-			printf("%5.1f s  state %d  position %7.2f  %s%s\n", elapsed, (int)state, player->position(),
+			const VideoPlayer::Stats s = player->stats();
+			printf("%5.1f s  %-9s position %7.2f  %s%s", elapsed,
+					state == VideoPlayer::PLAYING ? "playing" : state == VideoPlayer::BUFFERING ? "buffering" :
+					state == VideoPlayer::OPENING ? "opening" : "other", player->position(),
 					player->decoder_status().c_str(), frame.valid() ? "" : "  (no frame yet)");
+			if (s.network) {
+				printf("  %.1f fps shown, network %.2f MB/s, video %.2f MB/s, %.1f MB buffered, %d rebuffers", s.shown_fps,
+						s.network_rate / 1048576.0, s.video_rate / 1048576.0, s.buffered / 1048576.0, s.rebuffers);
+			}
+			const std::string source = player->source_status();
+			if (state == VideoPlayer::BUFFERING && !source.empty()) printf("  [%s]", source.c_str());
+			printf("\n");
 			fflush(stdout);
 		}
 		if (state == VideoPlayer::FAILED) {

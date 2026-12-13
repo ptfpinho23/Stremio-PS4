@@ -7,6 +7,7 @@
 
 #include "../render/renderer.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -56,6 +57,12 @@ public:
 		double convert_ms = 0;  // YUV -> RGBA time per frame
 		int dropped = 0;        // frames discarded because they were late
 		bool dropping = false;  // the decoder is skipping frames to keep up
+		// Network sources (HTTP): download speed against what the video needs.
+		bool network = false;
+		double network_rate = 0; // bytes per second while downloading flat out (0: not measured yet)
+		double video_rate = 0;   // bytes per second the stream takes on average (0: unknown)
+		uint64_t buffered = 0;   // bytes downloaded ahead of the demuxer
+		int rebuffers = 0;       // times playback stopped to buffer
 	};
 	virtual ~VideoPlayer() = default;
 

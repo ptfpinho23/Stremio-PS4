@@ -14,6 +14,11 @@
 // still can't keep up, non-reference frames are dropped at the decoder so
 // the audio keeps flowing.
 //
+// When the network can't keep up (the audio queue runs dry while the demuxer
+// waits for bytes), the player stops the clock and shows "Buffering" until a
+// few seconds of the stream are downloaded again, rather than showing the odd
+// frame as bytes trickle in. Playback also starts that way.
+//
 // Network input goes through a ByteSource (RangeReader over our HTTP stack:
 // curl / libSceHttp, or TorrentStream for magnet links) as a custom
 // AVIOContext, the same on both platforms; FFmpeg's own network code isn't
@@ -34,6 +39,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <deque>
 
 #if defined(STREMIO_PS4)
@@ -62,6 +68,24 @@ const double MAX_QUEUED_AUDIO = 1.0; // seconds
 const int RATE = 48000, CHANNELS = 2;
 const size_t THREAD_STACK = 1024 * 1024;
 const int AVIO_BUFFER = 256 * 1024;
+// Buffering: entered once the demuxer has waited this long for the network
+// with nothing left to play; left with a few seconds of the stream downloaded
+// ahead: few when the connection is clearly faster than the video, more when
+// it's close, and as much as is sensible when it's slower (playback will stop
+// again, so each run should at least be long). Bounded in bytes, since the
+// bitrate is the file's average.
+const double STALL_AFTER = 0.25; // seconds
+const double BUFFER_SECONDS_FAST = 1.5, BUFFER_SECONDS = 4.0, BUFFER_SECONDS_SLOW = 8.0;
+const uint64_t BUFFER_MIN = 1024 * 1024, BUFFER_MAX = 16 * 1024 * 1024; // bytes
+// Containers that describe their streams in a header need little probing;
+// FFmpeg's default reads 5 MB before playback starts.
+const int64_t PROBE_BYTES = 2 * 1024 * 1024;
+
+std::string megabits(double bytes_per_second) {
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%.1f Mbit/s", bytes_per_second * 8 / 1e6);
+	return buf;
+}
 
 std::string av_error(int err) {
 	char buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -333,11 +357,16 @@ public:
 		abort_ = false;
 		eof_ = false;
 		has_audio_ = false;
+		has_video_ = false;
 		duration_ = 0;
 		audio_end_ = start;
 		wall_pts_ = start;
 		wall_running_ = false;
 		want_playing_ = true;
+		io_wait_since_ = 0;
+		bitrate_ = 0;
+		rebuffers_ = 0;
+		stats_logged_ = platform::now();
 		url_ = url;
 		headers_ = headers;
 		start_ = start;
@@ -406,14 +435,10 @@ public:
 			state_ = FAILED;
 			return;
 		}
-		if (state_ == OPENING && opened_) {
-			state_ = want_playing_ ? PLAYING : PAUSED;
-			if (state_ == PLAYING) {
-				wall_running_ = true;
-				wall_start_ = platform::now();
-				if (audio_ok_) audio_.set_paused(false);
-			}
-		}
+		// Playback starts (and restarts) from BUFFERING: the clock runs once
+		// there is something to play.
+		if (state_ == OPENING && opened_) state_ = want_playing_ ? BUFFERING : PAUSED;
+		update_buffering();
 		// Present the newest frame that is due.
 		bool have = false, ended = false;
 		{
@@ -440,6 +465,54 @@ public:
 		sample_stats();
 	}
 
+	// PLAYING <-> BUFFERING (main thread).
+	void update_buffering() {
+		if (state_ != PLAYING && state_ != BUFFERING) return;
+		size_t frames;
+		double audio_queued;
+		{
+			threads::Lock lock(mutex_);
+			frames = frames_.size();
+			audio_queued = audio_ok_ ? audio_.queued() : 0;
+		}
+		if (state_ == PLAYING) {
+			const double waiting = io_wait_since_;
+			const bool stalled = waiting > 0 && platform::now() - waiting > STALL_AFTER;
+			// Out of pictures or out of sound: stop both together (the audio
+			// queue is the longer one, and would play on over a frozen picture).
+			const bool nothing_to_play = (has_video_ && frames == 0) || (has_audio_ && audio_queued < 0.05);
+			if (stalled && nothing_to_play && !eof_) {
+				wall_pts_ = clock();
+				wall_running_ = false;
+				if (audio_ok_) audio_.set_paused(true);
+				state_ = BUFFERING;
+				if (uploads_ > 0) rebuffers_++;
+			}
+			return;
+		}
+		// The decode thread fills its queues and then idles (see `full` in
+		// its loop); the source goes on downloading ahead meanwhile.
+		const bool queues_full = frames >= MAX_FRAMES || (has_audio_ && audio_queued >= MAX_QUEUED_AUDIO * 0.9);
+		bool source_ready = true;
+		{
+			threads::Lock lock(mutex_);
+			ByteSource::Progress p;
+			if (reader_ && reader_->progress(p)) {
+				const double need = bitrate_;
+				const double seconds = p.rate <= 0 || need <= 0 ? BUFFER_SECONDS :
+						p.rate >= need * 1.3 ? BUFFER_SECONDS_FAST : p.rate >= need ? BUFFER_SECONDS : BUFFER_SECONDS_SLOW;
+				const uint64_t target = need > 0 ? std::min(BUFFER_MAX, std::max(BUFFER_MIN, (uint64_t)(need * seconds))) : BUFFER_MIN;
+				source_ready = p.complete || p.buffered >= target;
+			}
+		}
+		if (eof_ || (queues_full && source_ready)) {
+			wall_running_ = true;
+			wall_start_ = platform::now();
+			if (audio_ok_) audio_.set_paused(false);
+			state_ = PLAYING;
+		}
+	}
+
 	Stats stats() const override {
 		threads::Lock lock(stats_mutex_);
 		return stats_;
@@ -452,7 +525,17 @@ public:
 	const Texture &frame() const override { return texture_; }
 	std::string source_status() const override {
 		threads::Lock lock(mutex_);
-		return reader_ ? reader_->status() : std::string();
+		if (!reader_) return std::string();
+		const std::string status = reader_->status(); // torrents: peers and speed
+		if (!status.empty()) return status;
+		// HTTP: the download speed, against what the video needs when it's short.
+		ByteSource::Progress p;
+		if (!reader_->progress(p) || p.rate <= 0) return std::string();
+		const double need = bitrate_;
+		if (need > 0 && p.rate < need) {
+			return "The connection is too slow for this video: " + megabits(p.rate) + " of the " + megabits(need) + " it needs";
+		}
+		return "Downloading at " + megabits(p.rate);
 	}
 	std::string decoder_status() const override {
 		threads::Lock lock(mutex_);
@@ -614,6 +697,7 @@ private:
 			acc_ = StatAcc();
 		}
 		dropped_late_ = 0;
+		io_wait_since_ = 0;
 		reorder_late_ = 0;
 		reorder_last_ = -1;
 		opened_ = false;
@@ -804,7 +888,30 @@ private:
 		s.convert_ms = acc_.converted ? acc_.convert_time * 1000 / acc_.converted : 0;
 		s.dropped = dropped_late_;
 		s.dropping = acc_.dropping;
+		s.rebuffers = rebuffers_;
+		s.video_rate = bitrate_;
+		{
+			threads::Lock source_lock(mutex_);
+			ByteSource::Progress p;
+			if (reader_ && reader_->progress(p)) {
+				s.network = true;
+				s.network_rate = p.rate;
+				s.buffered = p.buffered;
+			}
+		}
 		stats_ = s;
+		// The same in the log every 10 s, so a session can be read afterwards.
+		if (now - stats_logged_ >= 10.0 && (state_ == PLAYING || state_ == BUFFERING)) {
+			stats_logged_ = now;
+			char net[112] = "";
+			if (s.network) {
+				snprintf(net, sizeof(net), "; network %.2f MB/s, video %.2f MB/s, %.1f MB buffered", s.network_rate / 1048576.0,
+						s.video_rate / 1048576.0, s.buffered / 1048576.0);
+			}
+			platform::log("ffmpeg: %s at %.0f s: %.1f fps decoded, %.1f shown, decode %.1f ms, convert %.1f ms, %d late, %d rebuffers%s",
+					state_ == PLAYING ? "playing" : "buffering", std::max(0.0, clock()), s.decode_fps, s.shown_fps, s.decode_ms,
+					s.convert_ms, s.dropped, s.rebuffers, net);
+		}
 		acc_.decode_time = acc_.convert_time = 0;
 		acc_.packets = acc_.converted = acc_.decoded = 0;
 		stats_uploads_ = uploads_;
@@ -893,7 +1000,9 @@ private:
 	// AVIOContext callbacks over the RangeReader.
 	static int avio_read(void *self, uint8_t *buf, int size) {
 		FfmpegPlayer *p = static_cast<FfmpegPlayer *>(self);
+		p->io_wait_since_ = platform::now(); // returns at once when the bytes are there
 		const int n = p->reader_->read(p->io_pos_, buf, size);
+		p->io_wait_since_ = 0;
 		if (n == 0) return AVERROR_EOF;
 		if (n < 0) return p->abort_ ? AVERROR_EXIT : AVERROR(EIO);
 		p->io_pos_ += n;
@@ -1083,6 +1192,7 @@ private:
 			hw.reset();
 			if (!open_decoder(vi, vdec)) {
 				vi = -1;
+				has_video_ = false;
 				if (ai < 0) fail("This video can't be decoded");
 				return;
 			}
@@ -1204,12 +1314,19 @@ private:
 			}
 		};
 
+		if (network && fmt->iformat && (strstr(fmt->iformat->name, "matroska") || strstr(fmt->iformat->name, "mp4"))) {
+			fmt->probesize = PROBE_BYTES;
+			fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+		}
 		if ((err = avformat_find_stream_info(fmt, nullptr)) < 0) {
 			fail("Couldn't read the stream: " + av_error(err));
 			goto done;
 		}
 		if (fmt->start_time != AV_NOPTS_VALUE) offset = fmt->start_time / (double)AV_TIME_BASE;
 		if (fmt->duration > 0) duration_ = fmt->duration / (double)AV_TIME_BASE;
+		if (network && duration_ > 0 && reader_->size() > 0) {
+			bitrate_ = reader_->size() / duration_.load(); // bytes per second, the file's average
+		}
 		vi = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
 		// Audio: the track marked default, else the first (FFmpeg's "best" picks
 		// the most channels, e.g. a dubbed 5.1 over the original stereo).
@@ -1268,6 +1385,7 @@ private:
 				vi >= 0 ? decoder_status().c_str() : "-", ai >= 0 ? avcodec_get_name(adec->codec_id) : "-",
 				ai >= 0 ? adec->ch_layout.nb_channels : 0, duration_.load());
 		has_audio_ = ai >= 0 && audio_ok_;
+		has_video_ = vi >= 0;
 		{
 			threads::Lock lock(mutex_);
 			for (unsigned i = 0; i < fmt->nb_streams; i++) {
@@ -1424,13 +1542,18 @@ private:
 	double start_ = 0;
 	std::unique_ptr<ByteSource> reader_; // guarded by mutex_ for reset/abort
 	int64_t io_pos_ = 0;
+	std::atomic<double> io_wait_since_{ 0 };  // when the demuxer began waiting for the source; 0 = it isn't
+	std::atomic<double> bitrate_{ 0 };        // bytes per second of the stream (network sources)
+	int rebuffers_ = 0;       // main thread
+	double stats_logged_ = 0; // main thread
 
 	std::atomic<bool> running_{ false };
 	mutable threads::Mutex mutex_;
 	std::deque<Frame> frames_;
 	Frame shown_;
 	std::vector<std::vector<uint8_t>> pool_;
-	std::atomic<bool> abort_{ false }, opened_{ false }, failed_{ false }, eof_{ false }, has_audio_{ false };
+	std::atomic<bool> abort_{ false }, opened_{ false }, failed_{ false }, eof_{ false }, has_audio_{ false },
+			has_video_{ false };
 	std::atomic<bool> seek_requested_{ false };
 	std::atomic<double> seek_target_{ 0 }, duration_{ 0 }, audio_end_{ 0 };
 	std::atomic<uint32_t> generation_{ 0 };

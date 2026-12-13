@@ -58,13 +58,32 @@ The `Stremio` facade ports the parts of
     10-bit on the PS4 that's 31 ms of decoding plus 9 ms of conversion per
     24 fps frame, which didn't fit on one thread.
   - Stats (`VideoPlayer::stats()`): pictures decoded and frames shown per
-    second, decode time per packet, conversion time per frame, late frames.
-    The player shows them top-left (Square; `stats=on` in `player.cfg`).
+    second, decode time per packet, conversion time per frame, late frames,
+    and for HTTP streams the download speed, the video's bitrate, the bytes
+    buffered and the rebuffer count. The player shows them top-left (Square;
+    `stats=on` in `player.cfg`) and logs them every 10 s.
   - The audio output queue is the master clock.
   - Embedded subtitles (text and PGS/DVD images) and audio-track switching.
   - It reads the stream through a `ByteSource`: `RangeReader` for HTTP
     (Range requests in 1 MB blocks over 4 parallel connections, up to 24 MB
     ahead, redirects resolved once) or `TorrentStream` for magnet links.
+    A block is readable while it downloads, a seek into the middle of one
+    downloads it from there, and the file's first block and last two stay
+    in memory (the header and Matroska's cues are read again between
+    seeks), so opening a stream costs kilobytes rather than several whole
+    blocks. `range_connections=1..8` in `player.cfg` changes the number of
+    connections.
+  - **Buffering.** Playback starts, and restarts after a stall, from
+    `BUFFERING`: the clock (audio output) stays stopped until the decoded
+    queues are full and the source has 1.5-8 s of the stream downloaded
+    ahead (more when the connection is slower than the video). A stall is
+    the demuxer waiting on the source for 0.25 s with no pictures or no
+    sound left. When the download speed is below the file's average
+    bitrate, the "Buffering…" line and the stats overlay say so: no player
+    change fixes that case (measured on a PS4 on Wi-Fi: ~1.5 MB/s against
+    3-4.5 MB/s 2160p streams, which showed as 5-7 fps).
+  - For Matroska and MP4 over the network, probing is limited to 2 MB
+    (FFmpeg's default read 5 MB before the first frame).
 - **`vdec2.cpp` (PS4):** `libSceVideodec2`, the PS4's H.264 / HEVC decoder
   for applications (a CPU + GPU-compute decoder: `libSceVdecSavc2` /
   `libSceVdecShevc` through `libSceGnmDriver`), fed the access units FFmpeg

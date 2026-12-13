@@ -658,7 +658,9 @@ void PlayerScreen::draw(Renderer &r) {
 }
 
 // Top-left: the decoder and its figures, e.g.
-// "HEVC 2160p · hardware" / "23.9 fps decoded · 23.9 shown · decode 4 ms · convert 9 ms".
+// "HEVC 2160p · hardware" / "23.9 fps decoded · 23.9 shown · decode 4 ms · convert 9 ms",
+// and for HTTP streams the download speed against the video's bitrate (red
+// when the connection is the slower one).
 void PlayerScreen::draw_stats(Renderer &r) {
 	const VideoPlayer::Stats s = player_->stats();
 	std::string decoder = player_->decoder_status();
@@ -667,11 +669,23 @@ void PlayerScreen::draw_stats(Renderer &r) {
 	snprintf(buf, sizeof(buf), "%.1f fps decoded \xC2\xB7 %.1f shown \xC2\xB7 decode %.0f ms \xC2\xB7 convert %.0f ms%s%s", s.decode_fps,
 			s.shown_fps, s.decode_ms, s.convert_ms, s.dropped > 0 ? (" \xC2\xB7 " + std::to_string(s.dropped) + " late").c_str() : "",
 			s.dropping ? " \xC2\xB7 dropping frames" : "");
+	// HTTP streams: "network 11.2 Mbit/s · video needs 25.3 Mbit/s · 8 MB buffered · 2 rebuffers".
+	char net[200] = "";
+	if (s.network) {
+		int n = s.network_rate > 0 ? snprintf(net, sizeof(net), "network %.1f Mbit/s", s.network_rate * 8 / 1e6)
+								   : snprintf(net, sizeof(net), "network: measuring");
+		if (s.video_rate > 0) n += snprintf(net + n, sizeof(net) - n, " \xC2\xB7 video needs %.1f Mbit/s", s.video_rate * 8 / 1e6);
+		n += snprintf(net + n, sizeof(net) - n, " \xC2\xB7 %.0f MB buffered", s.buffered / 1048576.0);
+		if (s.rebuffers > 0) snprintf(net + n, sizeof(net) - n, " \xC2\xB7 %d rebuffer%s", s.rebuffers, s.rebuffers == 1 ? "" : "s");
+	}
+	const bool too_slow = s.network && s.network_rate > 0 && s.video_rate > 0 && s.network_rate < s.video_rate;
 	Font &f = fonts_.small;
 	const float pad = S(14), line = f.size() * 1.4f;
-	const float w = std::max(f.measure(decoder), f.measure(buf)) + 2 * pad;
+	const int lines = net[0] ? 3 : 2;
+	const float w = std::max(std::max(f.measure(decoder), f.measure(buf)), net[0] ? f.measure(net) : 0.0f) + 2 * pad;
 	const float x = S(40), y = S(40);
-	r.rounded_rect(x, y, w, 2 * line + pad, S(8), rgb(0x000000, 0.6f));
+	r.rounded_rect(x, y, w, lines * line + pad, S(8), rgb(0x000000, 0.6f));
 	r.text(f, decoder, x + pad, y + pad * 0.5f + f.size(), theme::BASE_CONTENT);
 	r.text(f, buf, x + pad, y + pad * 0.5f + f.size() + line, theme::BASE_CONTENT_MUTED);
+	if (net[0]) r.text(f, net, x + pad, y + pad * 0.5f + f.size() + 2 * line, too_slow ? theme::ERROR : theme::BASE_CONTENT_MUTED);
 }

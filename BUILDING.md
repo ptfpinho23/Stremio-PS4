@@ -154,7 +154,11 @@ readahead behaves as during playback.
 ## Debugging on the console
 
 - **App log:** `/data/stremio_ps4.log`. Every line is flushed immediately,
-  so it survives crashes.
+  so it survives crashes, and starts with the seconds since the app
+  started. While a video plays, a `ffmpeg: playing at …` line every 10 s
+  gives the frame rates, decode times, download speed and bitrate: a
+  `network` figure below the `video` one means the connection, not the
+  decoder, is what's holding playback back.
 - **Kernel log:** `nc <ps4-ip> 3232`, served by GoldHEN. Crash reports
   there show the exception, the thread name and the loaded system modules.
 - **System libraries:** `curl -Q DECRYPT ftp://<ps4-ip>:2121/system/common/lib/X.sprx`
