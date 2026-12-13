@@ -244,6 +244,11 @@ do (`src/net/urls.h`, unit tested):
   ~50 ms per frame; padded to 1440 it takes 1.7 ms. The FFmpeg player pads
   frame rows to a multiple of 32 pixels and draws only the picture's columns
   (`Texture::shown_width`).
+- **System dialogs and the enter button.** With `ATTRIBUTE` 0 in
+  `param.sfo`, system dialogs (the keyboard Search opens, `libSceImeDialog`)
+  take Circle as enter and Cross as cancel: pressing Cross on a key closed
+  the keyboard. The package sets `ATTRIBUTE` 2 (Cross is enter). The app
+  doesn't read the controller while the keyboard is open.
 - **Translucent text.** The text shader ignores the alpha of the fill
   colour, so translucent text is pre-blended toward the backdrop.
 

@@ -201,6 +201,7 @@ extern "C" int32_t ime_dialog_term() __asm__("sceImeDialogTerm");
 
 int g_ime_module = 1; // 1: not loaded yet; 0: loaded; < 0: failed
 bool g_ime_open = false;
+int g_ime_status = -1; // the last status logged
 std::vector<uint16_t> g_ime_text, g_ime_title;
 
 std::vector<uint16_t> to_utf16(const std::string &s) {
@@ -299,7 +300,8 @@ bool init(int width, int height) {
 
 bool poll(uint32_t &held) {
 	held = 0;
-	if (g_pad < 0) {
+	// The system keyboard has the controller while it is open.
+	if (g_pad < 0 || g_ime_open) {
 		return true;
 	}
 	OrbisPadData data;
@@ -502,27 +504,30 @@ bool keyboard_open(const std::string &title, const std::string &text, int max_ch
 	param.vertical_alignment = 1;
 	param.title = g_ime_title.data();
 	const int rc = ime_dialog_init(&param, nullptr);
-	if (rc < 0) {
-		log("keyboard: sceImeDialogInit -> 0x%08X", rc);
-		return false;
-	}
+	log("keyboard: sceImeDialogInit -> 0x%08X (user %d, %d characters at most)", rc, g_user, max_chars);
+	if (rc < 0) return false;
 	g_ime_open = true;
+	g_ime_status = -1;
 	return true;
 }
 
 KeyboardState keyboard_poll(std::string &text) {
 	if (!g_ime_open) return KEYBOARD_CLOSED;
-	if (ime_dialog_get_status() != 2) return KEYBOARD_OPEN;
+	const int status = ime_dialog_get_status();
+	if (status != g_ime_status) {
+		log("keyboard: status %d", status);
+		g_ime_status = status;
+	}
+	if (status != 2) return KEYBOARD_OPEN;
 	ImeDialogResult result;
 	memset(&result, 0, sizeof(result));
 	const int rc = ime_dialog_get_result(&result);
-	ime_dialog_term();
+	const int term = ime_dialog_term();
 	g_ime_open = false;
-	if (rc < 0 || result.end_status != 0) {
-		if (rc < 0) log("keyboard: sceImeDialogGetResult -> 0x%08X", rc);
-		return KEYBOARD_CANCELLED;
-	}
 	text = from_utf16(g_ime_text.data(), g_ime_text.size());
+	log("keyboard: sceImeDialogGetResult -> 0x%08X, end status %d, %zu bytes of text (first words %04X %04X %04X %04X), term 0x%08X", rc,
+			result.end_status, text.size(), g_ime_text[0], g_ime_text[1], g_ime_text[2], g_ime_text[3], term);
+	if (rc < 0 || result.end_status != 0) return KEYBOARD_CANCELLED;
 	return KEYBOARD_DONE;
 }
 

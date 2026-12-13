@@ -75,11 +75,13 @@ stage: $(STAGE)/eboot.bin
 	cp $(TOOLCHAIN)/src/modules/right.sprx $(STAGE)/sce_sys/about/
 	cp sce_sys/icon0.png $(STAGE)/sce_sys/
 	rm -rf $(STAGE)/assets && cp -r assets $(STAGE)/assets
+	@# ATTRIBUTE 2: Cross is the enter button in system dialogs (the keyboard). With 0
+	@# they take Circle as enter, and Cross cancels them.
 	cd $(STAGE) && rm -f sce_sys/param.sfo && \
 	$(BIN)/PkgTool.Core sfo_new sce_sys/param.sfo && \
 	$(BIN)/PkgTool.Core sfo_setentry sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1 && \
 	$(BIN)/PkgTool.Core sfo_setentry sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value '$(PKG_VERSION)' && \
-	$(BIN)/PkgTool.Core sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 18 --value 0 && \
+	$(BIN)/PkgTool.Core sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 18 --value 2 && \
 	$(BIN)/PkgTool.Core sfo_setentry sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value 'gde' && \
 	$(BIN)/PkgTool.Core sfo_setentry sce_sys/param.sfo FORMAT --type Utf8 --maxsize 4 --value 'obs' && \
 	$(BIN)/PkgTool.Core sfo_setentry sce_sys/param.sfo CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)' && \
