@@ -57,6 +57,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: build_ps4/stremio-ps4-*.pkg
+          fail_on_unmatched_files: true
+          generate_release_notes: true
 
   desktop:
     name: Desktop build and tests
