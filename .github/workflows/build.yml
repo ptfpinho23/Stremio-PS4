@@ -52,13 +52,20 @@ jobs:
           name: stremio-ps4
           path: build_ps4/stremio-ps4-*.pkg
 
+      # The release text is the tag's section of CHANGELOG.md.
+      - name: Release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > release_notes.md
+          cat release_notes.md
+
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: build_ps4/stremio-ps4-*.pkg
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          body_path: release_notes.md
 
   desktop:
     name: Desktop build and tests
