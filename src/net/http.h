@@ -54,13 +54,22 @@ bool backend_init();
 class RangeConnection {
 public:
 	virtual ~RangeConnection() = default;
+	// Receives the body as it arrives (on the calling thread).
+	using Sink = std::function<void(const uint8_t *data, size_t len)>;
 	// Fetches bytes [start, end] into `out`. Returns the HTTP status (206, or
 	// 200 when the server ignored the range and sent the file from 0), or < 0
 	// on a transport error, described in `error`. `total` (optional) receives
 	// the full size (Content-Range, else Content-Length). Gives up early once
 	// `cancel` is set.
+	// With a `sink`, the body goes there piece by piece instead of into `out`
+	// (at most end - start + 1 bytes), and only when it is the data asked for:
+	// a 206, or a 200 for a range starting at 0. A transport error may follow
+	// bytes already delivered; they stay valid.
 	virtual int fetch(uint64_t start, uint64_t end, std::vector<uint8_t> &out, uint64_t *total,
-			const std::atomic<bool> &cancel, std::string &error) = 0;
+			const std::atomic<bool> &cancel, std::string &error, const Sink *sink = nullptr) = 0;
+	// Seconds the last fetch waited for the response to start (connecting
+	// included): tells a reused connection from a new one in the log.
+	virtual double last_response_wait() const { return 0; }
 	// The URL requested now: the original one until a fetch followed redirects.
 	virtual std::string url() const = 0;
 };

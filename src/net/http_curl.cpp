@@ -94,13 +94,13 @@ public:
 	}
 
 	int fetch(uint64_t start, uint64_t end, std::vector<uint8_t> &out, uint64_t *total, const std::atomic<bool> &cancel,
-			std::string &error) override {
+			std::string &error, const Sink *sink) override {
 		out.clear();
 		if (!curl_) {
 			error = "curl init failed";
 			return -1;
 		}
-		Transfer t{ &out, &cancel, end - start + 1, std::string() };
+		Transfer t{ &out, &cancel, end - start + 1, std::string(), sink, curl_, start == 0, 0, false };
 		char range[64];
 		snprintf(range, sizeof(range), "%llu-%llu", (unsigned long long)start, (unsigned long long)end);
 		curl_easy_reset(curl_); // keeps the connection
@@ -121,8 +121,12 @@ public:
 		const CURLcode rc = curl_easy_perform(curl_);
 		long status = 0;
 		curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &status);
-		// A write "error" is us stopping once we have the range.
-		if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && out.size() >= t.want)) {
+		double wait = 0;
+		if (curl_easy_getinfo(curl_, CURLINFO_STARTTRANSFER_TIME, &wait) == CURLE_OK) response_wait_ = wait;
+		// A write "error" is us stopping once we have the range (or a body
+		// that isn't the range asked for).
+		const bool stopped = rc == CURLE_WRITE_ERROR && (t.refused || (sink ? t.delivered : out.size()) >= t.want);
+		if (rc != CURLE_OK && !stopped) {
 			error = curl_easy_strerror(rc);
 			if (cancel) error = "cancelled";
 			return -1;
@@ -142,6 +146,7 @@ public:
 	}
 
 	std::string url() const override { return url_; }
+	double last_response_wait() const override { return response_wait_; }
 
 private:
 	void set_headers(const std::vector<std::string> &headers) {
@@ -156,12 +161,30 @@ private:
 		const std::atomic<bool> *cancel;
 		uint64_t want;
 		std::string headers;
+		const Sink *sink;
+		CURL *curl;
+		bool from_zero;
+		uint64_t delivered; // to the sink
+		bool refused;       // the body isn't the range asked for
 	};
 
 	static size_t on_body(char *data, size_t size, size_t n, void *user) {
 		Transfer &t = *static_cast<Transfer *>(user);
 		if (*t.cancel) return 0;
 		const size_t len = size * n;
+		if (t.sink) {
+			long status = 0;
+			curl_easy_getinfo(t.curl, CURLINFO_RESPONSE_CODE, &status);
+			if (status >= 300 && status < 400) return len; // a redirect's body
+			if (!(status == 206 || (status == 200 && t.from_zero))) {
+				t.refused = true;
+				return 0;
+			}
+			const size_t take = (size_t)std::min<uint64_t>(len, t.want - std::min(t.want, t.delivered));
+			if (take > 0) (*t.sink)(reinterpret_cast<const uint8_t *>(data), take);
+			t.delivered += take;
+			return t.delivered >= t.want ? 0 : len;
+		}
 		const size_t take = (size_t)std::min<uint64_t>(len, t.want - std::min<uint64_t>(t.want, t.out->size()));
 		t.out->insert(t.out->end(), data, data + take);
 		return t.out->size() >= t.want ? 0 : len; // stop once the range is complete
@@ -188,6 +211,7 @@ private:
 	}
 
 	std::string url_;
+	double response_wait_ = 0;
 	CURL *curl_ = nullptr;
 	std::vector<std::string> header_list_;
 	curl_slist *headers_ = nullptr;

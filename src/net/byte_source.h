@@ -24,6 +24,14 @@ public:
 	// A progress line for the player while it waits (torrent peers and
 	// speed); empty when there's nothing to say. Any thread.
 	virtual std::string status() { return std::string(); }
+	// How the download is doing, for the player's buffering decisions and
+	// stats. False when the source can't tell. Any thread.
+	struct Progress {
+		double rate = 0;       // bytes per second while downloading flat out; 0 = not measured yet
+		uint64_t buffered = 0; // bytes ready from the read position on, without a gap
+		bool complete = false; // nothing more will be buffered (end of the file, or the buffer is full)
+	};
+	virtual bool progress(Progress &) { return false; }
 
 	// http(s):// URLs and magnet: links.
 	static bool supports(const std::string &url);

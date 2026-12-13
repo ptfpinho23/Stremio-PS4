@@ -131,11 +131,13 @@ if(STREMIO_TESTS)
         tests/test_json.cpp
         tests/test_models.cpp
         tests/test_nv12.cpp
+        tests/test_range_reader.cpp
         tests/test_stremio.cpp
         tests/test_subtitles.cpp
         tests/test_torrent.cpp
         tests/test_urls.cpp
         src/net/urls.cpp
+        src/net/range_reader.cpp
         src/torrent/bencode.cpp
         src/torrent/magnet.cpp
         src/torrent/sha1.cpp

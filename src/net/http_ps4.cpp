@@ -146,10 +146,10 @@ public:
 	}
 
 	int fetch(uint64_t start, uint64_t end, std::vector<uint8_t> &out, uint64_t *total, const std::atomic<bool> &cancel,
-			std::string &error) override {
+			std::string &error, const Sink *sink) override {
 		for (int hops = 0; hops < 8; hops++) {
 			std::string location;
-			const int rc = fetch_once(start, end, out, total, cancel, error, location);
+			const int rc = fetch_once(start, end, out, total, cancel, error, location, sink);
 			if (location.empty()) return rc;
 			const std::string next = resolve(url_, location);
 			headers_ = urls::redirect_headers(url_, next, headers_);
@@ -163,6 +163,7 @@ public:
 	}
 
 	std::string url() const override { return url_; }
+	double last_response_wait() const override { return response_wait_; }
 
 private:
 	// Location relative to the current URL ("/path" or a full URL).
@@ -188,7 +189,7 @@ private:
 	}
 
 	int fetch_once(uint64_t start, uint64_t end, std::vector<uint8_t> &out, uint64_t *total,
-			const std::atomic<bool> &cancel, std::string &error, std::string &location) {
+			const std::atomic<bool> &cancel, std::string &error, std::string &location, const Sink *sink) {
 		out.clear();
 		if (tpl_ < 0 || conn_ < 0) {
 			error = describe(tpl_ < 0 ? tpl_ : conn_);
@@ -209,9 +210,11 @@ private:
 		char range[64];
 		snprintf(range, sizeof(range), "bytes=%llu-%llu", (unsigned long long)start, (unsigned long long)end);
 		sceHttpAddRequestHeader(req, "Range", range, 0);
+		const double sent = platform::now();
 		int rc = sceHttpSendRequest(req, nullptr, 0);
 		int32_t status = 0;
 		if (rc >= 0) rc = sceHttpGetStatusCode(req, &status);
+		response_wait_ = platform::now() - sent;
 		if (rc < 0) {
 			error = describe(rc);
 			sceHttpDeleteRequest(req);
@@ -238,24 +241,35 @@ private:
 				if (sceHttpGetResponseContentLength(req, &type, &length) >= 0) *total = length;
 			}
 		}
-		if (status == 206 || status == 200) {
+		// With a sink, only the range asked for is read (a 200 for a range
+		// that doesn't start at 0 is the whole file: the caller retries).
+		if (status == 206 || (status == 200 && (!sink || start == 0))) {
 			const uint64_t want = end - start + 1;
-			out.reserve((size_t)want);
+			uint64_t got = 0;
+			if (!sink) out.reserve((size_t)want);
 			chunk_.resize(64 * 1024);
-			while (out.size() < want && !cancel) {
-				const int n = sceHttpReadData(req, chunk_.data(), (uint32_t)chunk_.size());
+			while (got < want && !cancel) {
+				const int n = sceHttpReadData(req, chunk_.data(), (uint32_t)std::min<uint64_t>(chunk_.size(), want - got));
 				if (n < 0) {
 					error = describe(n);
 					rc = n;
 					break;
 				}
 				if (n == 0) break;
-				const size_t take = std::min<size_t>((size_t)n, (size_t)(want - out.size()));
-				out.insert(out.end(), chunk_.data(), chunk_.data() + take);
+				if (sink) {
+					(*sink)(chunk_.data(), (size_t)n);
+				} else {
+					out.insert(out.end(), chunk_.data(), chunk_.data() + n);
+				}
+				got += (uint64_t)n;
 			}
 			if (cancel) {
 				error = "cancelled";
 				rc = -1;
+			} else if (rc >= 0 && status == 206 && got == want) {
+				// Read the end of the response too, so the request is complete
+				// and the connection can carry the next one.
+				sceHttpReadData(req, chunk_.data(), 1);
 			}
 		}
 		sceHttpDeleteRequest(req);
@@ -265,6 +279,7 @@ private:
 	std::string url_;
 	std::vector<std::string> headers_;
 	int tpl_ = -1, conn_ = -1;
+	double response_wait_ = 0;
 	std::vector<uint8_t> chunk_; // heap, not stack
 };
 
